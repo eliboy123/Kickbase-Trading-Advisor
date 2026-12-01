@@ -116,58 +116,87 @@ def calculate_kickbase_points(player_df, season_start="2026-08-01", last_games=5
 
 
 def join_current_squad(token, league_id, today_df_results, start_estimates=None, point_stats=None):
-    squad_players = get_players_in_squad(token, league_id)
+    """Report every live squad member, including players without a model forecast."""
+    from kickbase_api.config import BASE_URL, get_json_with_token
 
-    squad_df = pd.DataFrame(squad_players["it"])
+    columns = [
+        "player_id", "last_name", "team_name", "position", "mv",
+        "mv_change_yesterday", "predicted_mv_target", "s_11_prob",
+        "start_11_est_pct", "observed_games",
+        "season_points_cached", "season_games_recorded", "season_avg_points",
+        "last5_points", "last5_avg_points", "last5_games_recorded",
+        "availability_status", "availability_note", "availability_code",
+    ]
+    players = get_players_in_squad(token, league_id)["it"]
+    if not players:
+        return pd.DataFrame(columns=columns)
 
-    # Join squad_df ("i") with today_df ("player_id")
-    squad_df = (
-        pd.merge(today_df_results, squad_df, left_on="player_id", right_on="i")
-        .drop(columns=["i"])
-    )
+    # Live squad membership is authoritative, never the prediction table.
+    roster = pd.DataFrame(players)
+    squad = pd.DataFrame({"player_id": roster["i"].astype(str)})
+    for api_key, column in (("ln", "roster_last_name"), ("tn", "roster_team_name"),
+                            ("pos", "roster_position"), ("mv", "roster_mv"),
+                            ("prob", "s_11_prob")):
+        squad[column] = roster[api_key] if api_key in roster else np.nan
 
-    # Rename prob to s_11_prob for better understanding
-    if "prob" not in squad_df.columns:
-        squad_df["prob"] = np.nan  # Placeholder for non-pro users
-    squad_df = squad_df.rename(columns={"prob": "s_11_prob"})
+    predictions = today_df_results.copy()
+    predictions["player_id"] = predictions["player_id"].astype(str)
+    predictions = predictions.sort_values("date").drop_duplicates("player_id", keep="last")
+    squad = squad.merge(predictions, on="player_id", how="left", validate="many_to_one")
+    squad = squad.rename(columns={"mv_change_1d": "mv_change_yesterday"})
 
-    # Rename mv_change_1d to mv_change_yesterday for better understanding
-    squad_df = squad_df.rename(columns={"mv_change_1d": "mv_change_yesterday"})
-
-    # Rename "mv_x" to "mv" for better understanding
-    squad_df = squad_df.rename(columns={"mv_x": "mv"})
+    # Use live roster market values where available; cached model values are fallback.
+    for field in ("last_name", "team_name", "position", "mv"):
+        live = squad[f"roster_{field}"]
+        if field in ("position", "mv"):
+            live = pd.to_numeric(live, errors="coerce")
+        squad[field] = live.combine_first(squad[field])
 
     if start_estimates is not None:
-        squad_df = squad_df.merge(start_estimates, on="player_id", how="left")
+        estimates = start_estimates.copy()
+        estimates["player_id"] = estimates["player_id"].astype(str)
+        squad = squad.merge(estimates.drop_duplicates("player_id"),
+                            on="player_id", how="left", validate="many_to_one")
     else:
-        squad_df["start_11_est_pct"] = np.nan
-        squad_df["observed_games"] = np.nan
+        squad["start_11_est_pct"] = np.nan
+        squad["observed_games"] = np.nan
 
+    point_columns = ["season_points_cached", "season_games_recorded", "season_avg_points",
+                     "last5_points", "last5_avg_points", "last5_games_recorded"]
     if point_stats is not None:
-        squad_df = squad_df.merge(point_stats, on="player_id", how="left")
+        points = point_stats.copy()
+        points["player_id"] = points["player_id"].astype(str)
+        squad = squad.merge(points[["player_id"] + point_columns].drop_duplicates("player_id"),
+                            on="player_id", how="left", validate="many_to_one")
     else:
-        for column in ("season_points_cached", "season_games_recorded",
-                       "season_avg_points", "last5_points", "last5_avg_points",
-                       "last5_games_recorded"):
-            squad_df[column] = np.nan
+        for column in point_columns:
+            squad[column] = np.nan
 
-    # Read current injury/fitness/suspension status, distinct from minute heuristics.
-    squad_df = squad_df.merge(
-        get_current_availability(token, squad_df["player_id"]),
-        on="player_id", how="left"
-    )
+    # Fetch missing metadata read-only, especially for 500k players without forecasts.
+    fields = {"last_name": "ln", "team_name": "tn", "position": "pos", "mv": "mv"}
+    missing = squad[list(fields)].isna().any(axis=1)
+    for idx in squad.index[missing]:
+        pid = squad.at[idx, "player_id"]
+        try:
+            detail = get_json_with_token(f"{BASE_URL}/competitions/1/players/{pid}", token)
+            for column, api_key in fields.items():
+                if pd.isna(squad.at[idx, column]):
+                    value = detail.get(api_key)
+                    if value is not None:
+                        squad.at[idx, column] = value
+        except Exception as exc:
+            print(f"Cannot retrieve details for squad player {pid}: {type(exc).__name__}")
+        if pd.isna(squad.at[idx, "last_name"]):
+            squad.at[idx, "last_name"] = f"Unbekannt (ID {pid})"
 
-    # Keep official and heuristic estimates separate.
-    squad_df = squad_df[["last_name", "team_name", "mv", "mv_change_yesterday",
-                         "predicted_mv_target", "s_11_prob",
-                         "start_11_est_pct", "observed_games",
-                         "season_points_cached", "season_games_recorded",
-                         "season_avg_points", "last5_points",
-                         "last5_avg_points", "last5_games_recorded",
-                         "availability_status", "availability_note",
-                         "availability_code"]]
-
-    return squad_df 
+    squad = squad.merge(get_current_availability(token, squad["player_id"]),
+                        on="player_id", how="left", validate="many_to_one")
+    squad["availability_status"] = squad["availability_status"].fillna("Unbekannt")
+    if len(squad) != len(players):
+        raise RuntimeError("Squad inventory count does not match the live API roster")
+    return squad[columns].sort_values(
+        ["predicted_mv_target", "last_name"], ascending=[False, True], na_position="last"
+    ).reset_index(drop=True)
 
 
 # TODO Add fail-safe check before player expires if the prob (starting 11) is still high, so no injuries or anything. if it dropped. dont bid / reccommend
