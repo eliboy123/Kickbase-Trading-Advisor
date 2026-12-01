@@ -1,4 +1,4 @@
-from features.predictions.predictions import live_data_predictions, join_current_market, join_current_squad, estimate_start_11_from_minutes, calculate_kickbase_points, full_market_inventory
+from features.predictions.predictions import live_data_predictions, join_current_market, join_current_squad, estimate_start_11_from_minutes, calculate_kickbase_points, full_market_inventory, personal_transfer_inventory
 from features.predictions.preprocessing import preprocess_player_data, split_data
 from features.predictions.modeling import train_model, evaluate_model
 from kickbase_api.league import get_league_id
@@ -122,6 +122,27 @@ print("\n=== FULL SQUAD (UNFILTERED) ===")
 print(f"Total Kickbase squad players: {len(squad_recommendations_df)}")
 display(squad_recommendations_df)
 print("Missing model forecasts are shown as NaN, not silently removed.")
+
+# Read-only inventory of my open bids and own active market listings.
+own_bids_df, own_listings_df, transfer_unknown_df = personal_transfer_inventory(
+    token, league_id, full_market_df, squad_recommendations_df
+)
+print("\n=== MY OPEN BIDS ===")
+print(f"Identified open bids: {len(own_bids_df)}")
+display(own_bids_df)
+print(f"Total known bid amount: {own_bids_df['own_bid'].sum():,.0f} EUR")
+if own_bids_df["own_bid"].isna().any():
+    print("Warning: some bid amounts are unavailable; total is partial.")
+print("\n=== MY PLAYERS ON TRANSFER MARKET ===")
+print(f"Identified own listings: {len(own_listings_df)}")
+display(own_listings_df)
+print(f"Total known asking prices (not guaranteed proceeds): {own_listings_df['listing_price'].sum():,.0f} EUR")
+if own_listings_df["listing_price"].isna().any():
+    print("Warning: some listing prices are unavailable; total is partial.")
+if not transfer_unknown_df.empty:
+    print("\n=== PERSONAL TRANSFER DATA WARNINGS ===")
+    display(transfer_unknown_df)
+    print("Personal transfer data may be incomplete; do not treat empty results as no bids or listings.")
 
 # Fitness codes are fetched live on each run, independent of historic minutes.
 # A missing/unknown code must never be interpreted as a healthy player.
