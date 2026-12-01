@@ -123,6 +123,76 @@ print(f"Total Kickbase squad players: {len(squad_recommendations_df)}")
 display(squad_recommendations_df)
 print("Missing model forecasts are shown as NaN, not silently removed.")
 
+# Read-only actual fantasy lineup, separate from the historical 60-minute proxy.
+# /lineup returns player records in 'it'; 'lo' is the assigned lineup slot.
+print("\n=== MY ACTUAL KICKBASE LINEUP ===")
+try:
+    from kickbase_api.config import BASE_URL, get_json_with_token
+    lineup_data = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/lineup", token)
+    records = lineup_data.get("it") if isinstance(lineup_data, dict) else None
+    if not isinstance(records, list) or not all(isinstance(p, dict) for p in records):
+        raise ValueError("Unexpected lineup response structure.")
+    if not records or not any("lo" in p for p in records):
+        raise ValueError("No verifiable lineup slot information in API response.")
+
+    squad_by_id = {
+        str(row["player_id"]): row
+        for row in squad_recommendations_df.to_dict("records")
+    }
+    selected = []
+    for p in records:
+        slot = p.get("lo")
+        if slot is None:
+            continue
+        if isinstance(slot, bool) or not str(slot).isdigit():
+            raise ValueError("Unrecognized lineup slot format.")
+        pid = str(p.get("i", "") or "")
+        if pid in ("", "0"):
+            continue  # Empty position; not an actual player.
+        owned = squad_by_id.get(pid)
+        if owned is None:
+            raise ValueError("Lineup contains a player not found in current squad; refresh needed.")
+        selected.append({
+            "slot": int(slot),
+            "player_id": pid,
+            "last_name": owned["last_name"],
+            "team_name": owned["team_name"],
+            "position": owned["position"],
+            "mv": owned["mv"],
+            "last5_avg_points": owned["last5_avg_points"],
+            "start_11_est_pct": owned["start_11_est_pct"],
+            "predicted_mv_target": owned["predicted_mv_target"],
+            "availability_status": owned["availability_status"],
+        })
+    if len(selected) > 11 or len({p["slot"] for p in selected}) != len(selected) or len({p["player_id"] for p in selected}) != len(selected):
+        raise ValueError("Invalid or ambiguous lineup slots; not inferring starters.")
+    selected_ids = {p["player_id"] for p in selected}
+    columns = ["slot", "player_id", "last_name", "team_name", "position", "mv",
+               "last5_avg_points", "start_11_est_pct", "predicted_mv_target", "availability_status"]
+    actual_df = pd.DataFrame(selected, columns=columns).sort_values("slot")
+    print(f"Confirmed selected players: {len(actual_df)}/11")
+    print(f"Unfilled slots: {11 - len(actual_df)}")
+    counts = pd.to_numeric(actual_df["position"], errors="coerce").value_counts()
+    if len(actual_df) == 11 and counts.get(1, 0) == 1 and sum(counts.get(k, 0) for k in (2, 3, 4)) == 10:
+        print("Formation (derived from selected Kickbase positions): " + "-".join(str(int(counts.get(k, 0))) for k in (2, 3, 4)))
+    else:
+        print("Formation: not confirmed from complete lineup.")
+    display(actual_df)
+    print("Sum of available last-5 averages (historical comparison only): " +
+          str(actual_df["last5_avg_points"].sum(min_count=1)))
+    print("\n=== MY BENCH / NOT SELECTED ===")
+    display(squad_recommendations_df.loc[
+        ~squad_recommendations_df["player_id"].astype(str).isin(selected_ids),
+        ["player_id", "last_name", "team_name", "position", "mv", "last5_avg_points",
+         "start_11_est_pct", "predicted_mv_target", "availability_status"]
+    ])
+    print("Actual fantasy selection from /lineup; not a prediction of real-life starting XIs.")
+except Exception as exc:
+    print(f"Actual lineup unavailable ({type(exc).__name__}): no starters or bench inferred.")
+    if isinstance(exc, ValueError):
+        print(str(exc))
+    # Keep the existing market and squad report running.
+
 # Read-only inventory of my open bids and own active market listings.
 own_bids_df, own_listings_df, transfer_unknown_df = personal_transfer_inventory(
     token, league_id, full_market_df, squad_recommendations_df
