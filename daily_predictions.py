@@ -118,8 +118,10 @@ display(market_recommendations_df)
 
 # Join with current players on the team
 squad_recommendations_df = join_current_squad(token, league_id, live_predictions_df, start_estimates, point_stats)
-print("\n=== Squad Recommendations ===")
+print("\n=== FULL SQUAD (UNFILTERED) ===")
+print(f"Total Kickbase squad players: {len(squad_recommendations_df)}")
 display(squad_recommendations_df)
+print("Missing model forecasts are shown as NaN, not silently removed.")
 
 # Fitness codes are fetched live on each run, independent of historic minutes.
 # A missing/unknown code must never be interpreted as a healthy player.
