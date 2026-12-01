@@ -338,3 +338,115 @@ def full_market_inventory(token, league_id, predictions_df, start_estimates=None
         ["predicted_mv_target", "last_name"], ascending=[False, True], na_position="last"
     )
     return inventory[columns].reset_index(drop=True)
+
+
+def personal_transfer_inventory(token, league_id, full_market_df, full_squad_df):
+    """Read own open bids and own active listings; never mutate Kickbase state."""
+    from kickbase_api.config import BASE_URL, get_json_with_token
+
+    bid_columns = ["player_id", "last_name", "team_name", "mv", "listing_price",
+                   "own_bid", "hours_to_exp", "predicted_mv_target"]
+    sale_columns = ["player_id", "last_name", "team_name", "mv", "listing_price",
+                    "incoming_offer_count", "highest_incoming_offer", "predicted_mv_target"]
+    unknown_columns = ["player_id", "last_name", "reason"]
+    bids, sales, unknown = [], [], []
+
+    def number(value):
+        return pd.to_numeric(value, errors="coerce")
+
+    def get_offer_list(item):
+        offers = item.get("ofs")
+        return offers if isinstance(offers, list) and all(isinstance(o, dict) for o in offers) else None
+
+    # Only use known identity fields; don't log account data or raw API responses.
+    try:
+        settings = get_json_with_token(f"{BASE_URL}/user/settings", token)
+        user = settings.get("u", {})
+        own_id = user.get("i")
+        own_name = user.get("unm")
+    except Exception as exc:
+        own_id, own_name = None, None
+        print(f"Own bidder identity unavailable: {type(exc).__name__}")
+
+    def is_own_offer(offer):
+        bidder_id = offer.get("u") or offer.get("uoid")
+        if own_id is not None and bidder_id is not None:
+            return str(bidder_id) == str(own_id)
+        if own_name and offer.get("unm"):
+            return offer["unm"] == own_name
+        return None
+
+    market = full_market_df.copy()
+    market["player_id"] = market["player_id"].astype(str)
+    market = market.drop_duplicates("player_id").set_index("player_id")
+    roster = full_squad_df.copy()
+    roster["player_id"] = roster["player_id"].astype(str)
+    roster = roster.drop_duplicates("player_id").set_index("player_id")
+
+    try:
+        payload = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/market", token)
+        listings = payload["it"]
+        if not isinstance(listings, list):
+            raise ValueError("Unexpected market response")
+    except Exception as exc:
+        unknown.append({"player_id": None, "last_name": None,
+                        "reason": f"Live market unavailable: {type(exc).__name__}"})
+        return (pd.DataFrame(bids, columns=bid_columns),
+                pd.DataFrame(sales, columns=sale_columns),
+                pd.DataFrame(unknown, columns=unknown_columns))
+
+    for item in listings:
+        if not isinstance(item, dict) or item.get("i") is None:
+            unknown.append({"player_id": None, "last_name": None, "reason": "Invalid market entry"})
+            continue
+        pid = str(item["i"])
+        own_listing = pid in roster.index
+        info = market.loc[pid] if pid in market.index else {}
+        owned = roster.loc[pid] if own_listing else {}
+        name = owned.get("last_name", info.get("last_name", item.get("ln", f"ID {pid}")))
+        team = owned.get("team_name", info.get("team_name", item.get("tn")))
+        base = {"player_id": pid, "last_name": name, "team_name": team,
+                "mv": number(item.get("mv", owned.get("mv", info.get("mv")))),
+                "listing_price": number(item.get("prc", info.get("listing_price"))),
+                "predicted_mv_target": owned.get("predicted_mv_target", info.get("predicted_mv_target"))}
+
+        offers = get_offer_list(item)
+        # Player transfer detail is GET-only and reports open offers, not history.
+        # For our listings, get the full incoming offer list when available.
+        if offers is None or own_listing or any(is_own_offer(o) is None for o in offers):
+            try:
+                detail = get_json_with_token(
+                    f"{BASE_URL}/leagues/{league_id}/players/{pid}/transfers", token
+                )
+                detailed_offers = get_offer_list(detail)
+                if detailed_offers is not None:
+                    offers = detailed_offers
+                if pd.isna(base["mv"]):
+                    base["mv"] = number(detail.get("mv"))
+                if pd.isna(base["listing_price"]):
+                    base["listing_price"] = number(detail.get("prc"))
+            except Exception as exc:
+                unknown.append({"player_id": pid, "last_name": name,
+                                "reason": f"Transfer details unavailable: {type(exc).__name__}"})
+
+        if own_listing:
+            incoming = None if offers is None else [
+                number(o.get("uop")) for o in offers if is_own_offer(o) is not True
+            ]
+            known_amounts = [] if incoming is None else [x for x in incoming if pd.notna(x)]
+            sales.append({**base, "incoming_offer_count": np.nan if incoming is None else len(incoming),
+                          "highest_incoming_offer": max(known_amounts) if known_amounts else np.nan})
+        elif offers is not None:
+            mine = [o for o in offers if is_own_offer(o) is True]
+            for offer in mine:
+                bids.append({**base, "own_bid": number(offer.get("uop")),
+                             "hours_to_exp": number(item.get("exs")) / 3600})
+            if any(is_own_offer(o) is None for o in offers):
+                unknown.append({"player_id": pid, "last_name": name,
+                                "reason": "Offer bidder could not be identified"})
+        else:
+            unknown.append({"player_id": pid, "last_name": name, "reason": "Offer list unavailable"})
+
+    return (pd.DataFrame(bids, columns=bid_columns),
+            pd.DataFrame(sales, columns=sale_columns),
+            pd.DataFrame(unknown, columns=unknown_columns))
