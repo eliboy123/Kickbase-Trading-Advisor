@@ -50,4 +50,4 @@ jobs:
           MODE: ${{ inputs.mode }}
           CONFIRMATION: ${{ inputs.confirmation }}
         run: |
-          python scripts/market_bid.py --player "$PLAYER" --amount "$AMOUNT" --mode "$MODE" --confirmation "$CONFIRMATION"
+          python -m scripts.market_bid --player "$PLAYER" --amount "$AMOUNT" --mode "$MODE" --confirmation "$CONFIRMATION"
