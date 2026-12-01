@@ -123,6 +123,107 @@ print(f"Total Kickbase squad players: {len(squad_recommendations_df)}")
 display(squad_recommendations_df)
 print("Missing model forecasts are shown as NaN, not silently removed.")
 
+# Read-only acquisition costs and trading ledger. Never infer a cost from market value.
+print("\n=== MY ACQUISITION COSTS AND TRADING P&L ===")
+try:
+    from kickbase_api.config import BASE_URL, get_json_with_token
+    from kickbase_api.user import get_username
+    import math
+
+    owner = get_username(token)
+    feed = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/activitiesFeed?max=5000", token)
+    events = feed.get("af")
+    if not isinstance(events, list) or not owner:
+        raise ValueError("Activity feed or own username unavailable")
+    if len(events) >= 5000:
+        print("Warning: activity feed may be truncated; ledger is partial.")
+    trades = []
+    for entry in events:
+        if entry.get("t") != 15:
+            continue
+        d = entry.get("data") or {}
+        if owner not in (d.get("byr"), d.get("slr")):
+            continue
+        dt = entry.get("dt")
+        if not isinstance(dt, str) or not dt:
+            print("Warning: own transfer without timestamp; ledger may be incomplete.")
+            continue
+        if dt < league_start_date:
+            continue
+        pid = str(d.get("pi") or "")
+        price = pd.to_numeric(d.get("trp"), errors="coerce")
+        if not pid:
+            print("Warning: own transfer without player ID; ledger may be incomplete.")
+            continue
+        if pd.isna(price) or not math.isfinite(float(price)) or price < 0:
+            price = None
+        else:
+            price = int(price)
+        trades.append((dt, pid, d.get("pn"), d.get("byr") == owner, price))
+
+    # Process chronological events; same-player timestamp ties are ambiguous.
+    trades.sort(key=lambda t: t[0])
+    from collections import Counter
+    ties = Counter((t[0], t[1]) for t in trades)
+    holdings = {}
+    realized = []
+    for dt, pid, name, bought, price in trades:
+        if ties[(dt, pid)] > 1:
+            holdings.pop(pid, None)
+            print(f"Warning: ambiguous transfer timestamp for player {pid}; skipped.")
+            continue
+        if bought:
+            holdings[pid] = (dt, price)
+        else:
+            purchase = holdings.pop(pid, None)
+            cost = purchase[1] if purchase else None
+            realized.append({
+                "player_id": pid, "player": name,
+                "purchase_date": purchase[0] if purchase else None,
+                "sale_date": dt, "purchase_price": cost, "sale_price": price,
+                "realized_profit": price - cost if price is not None and cost is not None else None,
+            })
+    rows = []
+    for p in squad_recommendations_df.to_dict("records"):
+        pid = str(p["player_id"])
+        purchase = holdings.get(pid)
+        cost = purchase[1] if purchase else None
+        mv = pd.to_numeric(p.get("mv"), errors="coerce")
+        growth = pd.to_numeric(p.get("predicted_mv_target"), errors="coerce")
+        profit = mv - cost if cost is not None and pd.notna(mv) else None
+        row = {
+            "player_id": pid, "player": p["last_name"],
+            "purchase_date": purchase[0] if purchase else None,
+            "purchase_price": cost, "market_value": mv,
+            "unrealized_profit": profit,
+            "return_pct": round(100 * profit / cost, 2) if profit is not None and cost else None,
+            "forecast_daily_change": growth,
+        }
+        for days in (1, 3, 7):
+            row[f"scenario_profit_{days}d"] = (
+                mv + days * growth - cost
+                if cost is not None and pd.notna(mv) and pd.notna(growth) else None
+            )
+        rows.append(row)
+    cost_df = pd.DataFrame(rows)
+    print("Current holdings: acquisition prices matched by player ID and latest unsold purchase.")
+    display(cost_df)
+    print("Projection scenarios assume constant daily forecast; not guaranteed.")
+    realized_df = pd.DataFrame(realized, columns=["player_id", "player", "purchase_date",
+        "sale_date", "purchase_price", "sale_price", "realized_profit"])
+    print("\n=== MY COMPLETED SALES ===")
+    display(realized_df)
+    known_realized = pd.to_numeric(realized_df["realized_profit"], errors="coerce")
+    known_unrealized = pd.to_numeric(cost_df["unrealized_profit"], errors="coerce") if not cost_df.empty else pd.Series(dtype=float)
+    print(f"Verified cost basis: {known_unrealized.notna().sum()}/{len(cost_df)} current players")
+    print(f"Matched realized sales: {known_realized.notna().sum()}/{len(realized_df)}")
+    print(f"Known realized P&L: {known_realized.sum(min_count=1):,.0f} EUR")
+    print(f"Known unrealized P&L: {known_unrealized.sum(min_count=1):,.0f} EUR")
+    print(f"Combined known trading P&L: {pd.concat([known_realized, known_unrealized]).sum(min_count=1):,.0f} EUR")
+    print("Unknown acquisition costs (including initial allocations) are excluded; totals may be partial.")
+except Exception as exc:
+    print(f"Trading ledger unavailable ({type(exc).__name__}); existing report continues.")
+
 # Read-only actual fantasy lineup, separate from the historical 60-minute proxy.
 # /lineup returns player records in 'it'; 'lo' is the assigned lineup slot.
 print("\n=== MY ACTUAL KICKBASE LINEUP ===")
