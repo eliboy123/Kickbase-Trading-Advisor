@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 RUN pip install --no-cache-dir 'requests>=2.32.4,<3' 'numpy<3' 'pandas<3' 'scikit-learn>=1.4,<2' \
     && mkdir /data \
     && chown 10001:10001 /data
-COPY --chmod=0644 kickbase_manager.py manager_dashboard.py manager_reasoning.py manager_overview.py manager_strategy.py manager_forecast.py ./
+COPY --chmod=0644 kickbase_manager.py manager_dashboard.py manager_reasoning.py manager_overview.py manager_strategy.py manager_forecast.py manager_github_forecast.py ./
 COPY --chmod=0755 features/predictions ./features/predictions
 COPY --chmod=0755 kickbase_api ./kickbase_api
 COPY --chmod=0755 manager_web ./manager_web

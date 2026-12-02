@@ -26,6 +26,7 @@ from kickbase_api.player import get_player_performance_entries
 from kickbase_api.user import get_budget, get_players_in_squad, login
 from manager_dashboard import start_dashboard
 from manager_forecast import forecast_attempt_key
+from manager_github_forecast import load_state
 from manager_overview import Overview, actual_selection, player_name
 from manager_strategy import Action, BID_WEIGHTS, bid_options, lineup_options, market_candidates, sales_options
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
@@ -541,6 +542,7 @@ def main():
             LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten, Ruhephase=%s–%s Europe/Berlin",
                      live, league, INTERVAL // 60, QUIET_START.strftime("%H:%M"), QUIET_END.strftime("%H:%M"))
             forecast_worker = None
+            github_forecast = league == "17735581" and bool(os.getenv("KICK_GITHUB_TOKEN", "").strip())
             forecast_enabled = not args.once and os.getenv("KICK_ADVISOR_FORECAST", "1") == "1"
             while True:
                 manual = schedule.wait(once=args.once)
@@ -556,14 +558,21 @@ def main():
                 finally:
                     schedule.finish(manual)
                 if forecast_enabled and not quiet_until(datetime.now(BERLIN)):
-                    attempt = data / "advisor" / "last-attempt"
-                    attempt_key = forecast_attempt_key(datetime.now(BERLIN).date())
-                    attempted_today = attempt.is_file() and attempt.read_text() == attempt_key
+                    today = datetime.now(BERLIN).date()
+                    if github_forecast:
+                        state = load_state(data / "github-forecast.json", today.isoformat())
+                        attempted_today = bool(state and state.get("done"))
+                        worker = "manager_github_forecast.py"
+                        command = [sys.executable, "-u"]
+                    else:
+                        attempt = data / "advisor" / "last-attempt"
+                        attempted_today = attempt.is_file() and attempt.read_text() == forecast_attempt_key(today)
+                        worker = "manager_forecast.py"
+                        command = ["timeout", "45m", "nice", "-n", "10", sys.executable]
                     if not attempted_today and (forecast_worker is None or forecast_worker.poll() is not None):
                         try:
                             forecast_worker = subprocess.Popen(
-                                ["timeout", "45m", "nice", "-n", "10", sys.executable,
-                                 str(Path(__file__).resolve().with_name("manager_forecast.py")), str(manager.forecast)],
+                                [*command, str(Path(__file__).resolve().with_name(worker)), str(manager.forecast)],
                             )
                         except OSError as error:
                             LOG.warning("Advisor konnte nicht gestartet werden: %s", error)
