@@ -92,7 +92,7 @@ def refresh(destination, token, day):
                 reader = csv.DictReader(StringIO(data.decode("utf-8")))
                 rows = list(reader)
                 today = date.fromisoformat(day)
-                if reader.fieldnames != COLUMNS or not rows or any(
+                if reader.fieldnames not in (COLUMNS, COLUMNS + ["player_name"]) or not rows or any(
                     not row["player_id"].isdigit()
                     or not today - timedelta(days=1) <= date.fromisoformat(row["date"][:10]) <= today
                     or not math.isfinite(float(row["predicted_mv_target"])) for row in rows
