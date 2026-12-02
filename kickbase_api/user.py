@@ -13,7 +13,7 @@ def login(username, password):
         "loy": False,
         "rep": {}
     }
-    resp = requests.post(url, json=payload)
+    resp = requests.post(url, json=payload, timeout=20)
     resp.raise_for_status()
     data = resp.json()
     token = data.get("tkn")

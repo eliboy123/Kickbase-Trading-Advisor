@@ -1,0 +1,11 @@
+services:
+  kickbase:
+    build:
+      context: .
+      dockerfile: Dockerfile.manager
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - manager-data:/data
+volumes:
+  manager-data:

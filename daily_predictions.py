@@ -96,6 +96,17 @@ print(f"\nModel evaluation:\nSigns correct: {signs_percent:.2f}%\nRMSE: {rmse:.2
 # Make live data predictions
 live_predictions_df = live_data_predictions(today_df, model, features)
 
+# Optional handoff to the manager. Replace atomically so a reader sees a complete file.
+if forecast_path := os.getenv("KICK_FORECAST_FILE"):
+    from pathlib import Path
+
+    destination = Path(forecast_path)
+    temporary = destination.with_suffix(".tmp")
+    live_predictions_df[["player_id", "date", "predicted_mv_target"]].to_csv(
+        temporary, index=False
+    )
+    temporary.replace(destination)
+
 # Recent playing-time heuristic, not the official starting-XI probability.
 start_estimates = estimate_start_11_from_minutes(player_df)
 point_stats = calculate_kickbase_points(player_df)

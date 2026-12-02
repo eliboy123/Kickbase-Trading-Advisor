@@ -1,0 +1,319 @@
+"""Run a Kickbase league account on a fixed 45-minute schedule."""
+
+import argparse
+import csv
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import fcntl
+import hashlib
+import json
+import logging
+import math
+import os
+from pathlib import Path
+from statistics import median
+import sqlite3
+import time
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+import requests
+
+from kickbase_api.config import BASE_URL, get_json_with_token
+from kickbase_api.league import get_leagues_infos
+from kickbase_api.user import get_budget, get_players_in_squad, login
+
+INTERVAL = 45 * 60
+BERLIN = ZoneInfo("Europe/Berlin")
+FORMATIONS = ((3, 4, 3), (3, 5, 2), (4, 3, 3), (4, 4, 2), (4, 5, 1),
+              (5, 2, 3), (5, 3, 2), (5, 4, 1))
+LOG = logging.getLogger("kickbase_manager")
+
+
+@dataclass(frozen=True)
+class Action:
+    kind: str
+    key: str
+    path: str
+    body: dict | None
+    amount: int = 0
+    hold_seconds: int = 0
+
+
+def lineup_for(squad):
+    by_position = {position: [] for position in range(1, 5)}
+    for player in squad:
+        if player.get("st") == 0 and player.get("pos") in by_position:
+            by_position[player["pos"]].append(player)
+    for players in by_position.values():
+        players.sort(key=lambda player: (player.get("ap") or 0, player["mv"]), reverse=True)
+
+    options = []
+    for formation in FORMATIONS:
+        counts = (1, *formation)
+        if all(len(by_position[pos]) >= count for pos, count in enumerate(counts, 1)):
+            players = [player for pos, count in enumerate(counts, 1)
+                       for player in by_position[pos][:count]]
+            score = sum(player.get("ap") or 0 for player in players)
+            options.append((score, "-".join(map(str, formation)), players))
+    if not options:
+        return None
+
+    _, formation, players = max(options, key=lambda option: option[0])
+    return {"type": formation, "players": [str(player["i"]) for player in players]}
+
+
+def load_forecast(path):
+    if not path.is_file():
+        return {}
+    oldest = datetime.now(BERLIN).date() - timedelta(days=1)
+    with path.open(newline="") as file:
+        return {
+            row["player_id"]: float(row["predicted_mv_target"])
+            for row in csv.DictReader(file)
+            if datetime.fromisoformat(row["date"]).date() >= oldest
+            and math.isfinite(float(row["predicted_mv_target"]))
+        }
+
+
+def plan_trades(market, squad, lineup, forecast, available, max_bid, target_size):
+    owned = {str(player["i"]) for player in squad}
+    listed = {str(player["i"]) for player in market}
+    needs = {pos for pos, minimum in enumerate((1, 4, 4, 2), 1)
+             if sum(player.get("pos") == pos and player.get("st") == 0 for player in squad) < minimum}
+    bids = []
+    for player in market:
+        player_id = str(player["i"])
+        value = player.get("mv")
+        price = player.get("prc", player.get("price"))
+        expiry = player.get("exs")
+        average = player.get("ap") or 0
+        if player_id in owned or player.get("st") != 0 or player.get("pos") not in range(1, 5):
+            continue
+        if type(price) is not int or type(expiry) is not int or price <= 0 or expiry <= 0 or type(value) is not int or value <= 0:
+            continue
+        if player.get("ofs") or player.get("offers") or (player.get("ofc") or 0) > 0 or average <= 0:
+            continue
+        needed = player["pos"] in needs
+        if len(squad) >= target_size and (not needed or len(squad) >= target_size + 1):
+            continue
+        forecast_change = forecast.get(player_id, 0)
+        if forecast_change < -value * 0.02 and not needed:
+            continue
+        cap = value + min(max(int(forecast_change), 0), value // 50)
+        bid = max(price, value)
+        if bid <= min(cap, available, max_bid):
+            score = (needed, average * 1_000_000 / bid, forecast_change)
+            action = Action("bid", player_id, f"market/{quote(player_id, safe='')}/offers",
+                            {"price": bid}, bid, expiry + INTERVAL)
+            bids.append((score, action))
+
+    sales = []
+    if lineup and len(squad) > target_size:
+        protected = set(lineup["players"])
+        squad_by_id = {str(player["i"]): player for player in squad}
+        for listing in market:
+            player_id = str(listing["i"])
+            if player_id not in owned - protected:
+                continue
+            floor = max(1, squad_by_id[player_id]["mv"])
+            offers = listing.get("ofs", listing.get("offers")) or []
+            priced_offers = [
+                (offer.get("uop", offer.get("price")), offer.get("i", offer.get("id")))
+                for offer in offers if isinstance(offer, dict)
+            ]
+            valid = [(price, offer_id) for price, offer_id in priced_offers
+                     if type(price) is int and price >= floor and offer_id]
+            if valid:
+                _, offer_id = max(valid, key=lambda offer: offer[0])
+                path = (f"market/{quote(player_id, safe='')}/offers/"
+                        f"{quote(str(offer_id), safe='')}/accept")
+                sales.append(Action("accept", player_id, path, None,
+                                    hold_seconds=3 * 86400))
+                break
+
+    if not sales and lineup and len(squad) > target_size and len(owned & listed) < len(squad) - target_size:
+        protected = set(lineup["players"])
+        bench = [player for player in squad if str(player["i"]) not in protected | listed]
+        if bench:
+            typical_points = median(player.get("ap") or 0 for player in squad)
+            worst = min(bench, key=lambda player: (player.get("ap") or 0,
+                                                    forecast.get(str(player["i"]), 0)))
+            if (worst.get("ap") or 0) <= typical_points:
+                player_id = str(worst["i"])
+                # /market/{playerId}/sell immediately sells to Kickbase.
+                if type(worst.get("mv")) is int and worst["mv"] > 0:
+                    sales.append(Action("list", player_id, "market",
+                                        {"pi": player_id, "prc": worst["mv"]},
+                                        hold_seconds=3 * 86400))
+
+    return [action for _, action in sorted(bids, key=lambda pair: pair[0], reverse=True)], sales
+
+
+class Manager:
+    def __init__(self, account, password, league, db, live, reserve, max_bid, target_size, forecast):
+        self.account = account
+        self.account_key = hashlib.sha256(account.casefold().encode()).hexdigest()
+        self.password = password
+        self.league = league
+        self.db = db
+        self.live = live
+        self.reserve = reserve
+        self.max_bid = max_bid
+        self.target_size = target_size
+        self.forecast = forecast
+        self.token = None
+        self.base = f"{BASE_URL}/leagues/{quote(league, safe='')}"
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS actions (
+                at INTEGER NOT NULL, account TEXT NOT NULL, league TEXT NOT NULL,
+                kind TEXT NOT NULL, target TEXT NOT NULL, details TEXT NOT NULL,
+                state TEXT NOT NULL, amount INTEGER NOT NULL, until_at INTEGER NOT NULL
+            )
+        """)
+        self.db.commit()
+
+    def connect(self):
+        token = login(self.account, self.password)
+        if not token:
+            raise ValueError("Kickbase hat kein Login-Token zurückgegeben")
+        if not any(str(info["id"]) == self.league for info in get_leagues_infos(token)):
+            raise ValueError("Der Account gehört nicht zur konfigurierten Liga")
+        self.token = token
+
+    def pending(self, now):
+        return self.db.execute("""
+            SELECT kind, target, amount FROM actions
+            WHERE account = ? AND league = ? AND until_at > ?
+              AND state IN ('attempted', 'sent')
+        """, (self.account_key, self.league, now)).fetchall()
+
+    def execute(self, action, now):
+        state = "attempted" if self.live else "simulated"
+        cursor = self.db.execute("""
+            INSERT INTO actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (now, self.account_key, self.league, action.kind, action.key,
+              json.dumps(action.body), state, action.amount, now + action.hold_seconds))
+        self.db.commit()
+        LOG.info("%s %s %s %s", state, action.kind, action.key, action.body)
+        if not self.live:
+            return
+
+        response = requests.post(
+            f"{self.base}/{action.path}", json=action.body,
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=20, allow_redirects=False,
+        )
+        if not 200 <= response.status_code < 300:
+            if response.status_code == 401:
+                self.token = None
+            # Keep uncertain writes in the journal so a timeout or restart cannot repeat them.
+            raise ValueError(f"{action.kind}: Kickbase HTTP {response.status_code}")
+        self.db.execute("UPDATE actions SET state = 'sent' WHERE rowid = ?", (cursor.lastrowid,))
+        self.db.commit()
+        LOG.info("sent %s %s", action.kind, action.key)
+
+    def cycle(self):
+        if self.token is None:
+            self.connect()
+        now = int(time.time())
+        try:
+            market = get_json_with_token(f"{self.base}/market", self.token)["it"]
+            squad = get_players_in_squad(self.token, self.league)["it"]
+            budget = get_budget(self.token, self.league)
+            current = get_json_with_token(f"{self.base}/lineup", self.token)
+        except requests.HTTPError as error:
+            if error.response.status_code == 401:
+                self.token = None
+            raise
+
+        if type(budget) is not int:
+            raise ValueError("Unerwartetes Budgetformat")
+        if not isinstance(market, list) or not isinstance(squad, list) or not isinstance(current, dict):
+            raise ValueError("Unerwartetes Format für Markt, Kader oder Aufstellung")
+        listed = {str(item["i"]) for item in market}
+        lineup = lineup_for([player for player in squad if str(player["i"]) not in listed])
+        active = self.pending(now)
+        keys = {(kind, key) for kind, key, _ in active}
+        locked_funds = sum(amount for kind, _, amount in active if kind == "bid")
+        available = max(0, budget - self.reserve - locked_funds)
+        bids, sales = plan_trades(market, squad, lineup if budget >= 0 else None, load_forecast(self.forecast),
+                                 available, self.max_bid, self.target_size)
+        if lineup and budget >= 0:
+            current_players = current.get("players")
+            if isinstance(current_players, list) and all(isinstance(p, (str, int)) for p in current_players):
+                unchanged = current.get("type") == lineup["type"] and list(map(str, current_players)) == lineup["players"]
+            else:
+                unchanged = False
+            if not unchanged:
+                key = json.dumps(lineup, sort_keys=True)
+                if ("lineup", key) not in keys:
+                    self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=INTERVAL), now)
+
+        # One outstanding bid keeps the roster and budget reservations easy to reconcile.
+        if not locked_funds:
+            for bid in bids:
+                if ("bid", bid.key) not in keys:
+                    self.execute(bid, now)
+                    break
+        owned = {str(player["i"]) for player in squad}
+        sale_in_progress = any(
+            key in owned and (kind == "accept" or (kind == "list" and key not in listed))
+            for kind, key in keys
+        )
+        if sales and not sale_in_progress:
+            self.execute(sales[0], now)
+        LOG.info("Zyklus abgeschlossen: Markt=%d, Kader=%d, freies Budget=%d",
+                 len(market), len(squad), available)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="einen Durchlauf ausführen")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    data = Path(os.getenv("KICK_DATA", "/data"))
+    data.mkdir(parents=True, exist_ok=True)
+    live = os.getenv("KICK_MODE", "dry-run")
+    if live not in ("dry-run", "live"):
+        parser.error("KICK_MODE muss dry-run oder live sein")
+    try:
+        account, password, league = (
+            os.environ[name].strip() if name != "KICK_PASS" else os.environ[name]
+            for name in ("KICK_USER", "KICK_PASS", "KICK_LEAGUE_ID")
+        )
+        reserve = int(os.getenv("KICK_RESERVE", "1000000"))
+        max_bid = int(os.getenv("KICK_MAX_BID", "5000000"))
+        target = int(os.getenv("KICK_TARGET_SQUAD", "15"))
+        if not all((account, password, league)) or min(reserve, max_bid) < 0 or target < 11:
+            raise ValueError("Account, Liga oder Handelsgrenzen sind ungültig")
+    except (KeyError, ValueError) as error:
+        parser.error(str(error))
+
+    with (data / "manager.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("Ein Manager verwendet dieses Datenverzeichnis bereits")
+        with sqlite3.connect(data / "manager.sqlite3") as db:
+            manager = Manager(account, password, league, db, live == "live", reserve,
+                              max_bid, target, data / "forecast.csv")
+            LOG.info("Modus=%s, Liga=%s, Intervall=45 Minuten", live, league)
+            while True:
+                started = time.monotonic()
+                try:
+                    manager.cycle()
+                except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError, RuntimeError) as error:
+                    LOG.error("Zyklus abgebrochen: %s", error)
+                    if args.once:
+                        return 1
+                if args.once:
+                    return 0
+                next_cycle = started + INTERVAL
+                while next_cycle <= time.monotonic():
+                    next_cycle += INTERVAL
+                time.sleep(next_cycle - time.monotonic())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
