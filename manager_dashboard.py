@@ -1,4 +1,4 @@
-"""Local HTTP dashboard and authenticated manual run control."""
+"""Local HTTP dashboard with authenticated run control and Gemini chat."""
 
 from contextlib import closing
 from hmac import compare_digest
@@ -6,10 +6,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sqlite3
-from threading import Thread
+from threading import Lock, Thread
+import time
 from urllib.parse import urlsplit
 
+import requests
+
+from manager_reasoning import GeminiHTTPError, answer
+
 ASSETS = Path(__file__).with_name("manager_web")
+CHAT_DAILY_LIMIT = 8
 FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
@@ -44,7 +50,14 @@ def read_status(database, account, league, mode, interval, llm_enabled):
     }
 
 
-def start_dashboard(database, account, league, mode, interval, llm_enabled, schedule, control_token):
+def start_dashboard(database, account, league, mode, interval, llm_key, schedule, control_token):
+    chat_enabled = bool(llm_key and control_token)
+    control_bytes = control_token.encode()
+    chat_lock = Lock()
+    if chat_enabled:
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS gemini_chat_requests (at INTEGER NOT NULL)")
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(10)
@@ -54,14 +67,17 @@ def start_dashboard(database, account, league, mode, interval, llm_enabled, sche
             pass
 
         def do_POST(self):
-            if urlsplit(self.path).path != "/api/run":
+            path = urlsplit(self.path).path
+            if path not in ("/api/run", "/api/chat"):
                 self.send_error(404)
-            elif not control_token:
+            elif not control_bytes or (path == "/api/chat" and not chat_enabled):
                 self.send_error(403)
             elif self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
                 self.send_error(403)
-            elif not compare_digest(self.headers.get("X-Kickbase-Control", "").encode(), control_token.encode()):
+            elif not compare_digest(self.headers.get("X-Kickbase-Control", "").encode(), control_bytes):
                 self.send_error(401)
+            elif path == "/api/chat":
+                self.handle_chat()
             else:
                 result = schedule.request()
                 if result == "busy":
@@ -71,21 +87,86 @@ def start_dashboard(database, account, league, mode, interval, llm_enabled, sche
                     self.send_header("Content-Length", "0")
                     self.end_headers()
 
+        def handle_chat(self):
+            if self.headers.get_content_type() != "application/json":
+                self.send_error(415)
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 120000:
+                    self.send_error(413)
+                    return
+                messages = json.loads(self.rfile.read(size))["messages"]
+                if not isinstance(messages, list) or len(messages) not in (1, 3, 5, 7):
+                    raise ValueError
+                for index, message in enumerate(messages):
+                    expected_role, max_length = ("model", 5000) if index % 2 else ("user", 1200)
+                    if message["role"] != expected_role or not isinstance(message["text"], str):
+                        raise ValueError
+                    content = message["text"].strip()
+                    if not 0 < len(content) <= max_length:
+                        raise ValueError
+                    content.encode("utf-8")
+                    messages[index] = {"role": expected_role, "text": content}
+            except (OSError, ValueError, TypeError, KeyError):
+                self.send_error(400)
+                return
+            if not chat_lock.acquire(blocking=False):
+                self.send_error(409)
+                return
+            try:
+                status = read_status(database, account, league, mode, interval, bool(llm_key))
+                context = {
+                    "league": status["league"],
+                    "mode": status["mode"],
+                    "snapshot_at_unix": status["snapshot_at"],
+                    "snapshot": status["snapshot"],
+                    "recent_cycles": status["cycles"],
+                    "recent_actions": status["actions"],
+                }
+                now = int(time.time())
+                with closing(sqlite3.connect(database)) as db, db:
+                    db.execute("DELETE FROM gemini_chat_requests WHERE at <= ?", (now - 86400,))
+                    count = db.execute("SELECT COUNT(*) FROM gemini_chat_requests").fetchone()[0]
+                    if count < CHAT_DAILY_LIMIT:
+                        db.execute("INSERT INTO gemini_chat_requests VALUES (?)", (now,))
+                if count >= CHAT_DAILY_LIMIT:
+                    self.send_json(429, {"error": "Chat-Limit erreicht. Erlaubt sind acht Anfragen innerhalb von 24 Stunden."})
+                    return
+                reply = answer(llm_key, context, messages)
+            except GeminiHTTPError as error:
+                self.send_json(502, {"error": f"Gemini antwortet derzeit mit HTTP {error.status_code}."})
+                return
+            except (requests.RequestException, ValueError, TypeError, KeyError, IndexError, sqlite3.Error):
+                self.send_json(502, {"error": "Zurzeit konnte keine Gemini-Antwort abgerufen werden."})
+                return
+            finally:
+                chat_lock.release()
+            self.send_json(200, {"reply": reply})
+
+        def send_json(self, status_code, payload):
+            body = json.dumps(payload).encode()
+            self.send_payload(status_code, "application/json", body)
+
         def do_GET(self):
             path = urlsplit(self.path).path
             if path == "/api/status":
-                status = read_status(database, account, league, mode, interval, llm_enabled)
+                status = read_status(database, account, league, mode, interval, bool(llm_key))
                 status["manual_enabled"] = bool(control_token)
                 status["busy"] = schedule.busy()
-                body = json.dumps(status).encode()
-                content_type = "application/json"
+                status["chat_enabled"] = chat_enabled
+                self.send_json(200, status)
+                return
             elif path in FILES:
                 name, content_type = FILES[path]
                 body = (ASSETS / name).read_bytes()
             else:
                 self.send_error(404)
                 return
-            self.send_response(200)
+            self.send_payload(200, content_type, body)
+
+        def send_payload(self, status_code, content_type, body):
+            self.send_response(status_code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")

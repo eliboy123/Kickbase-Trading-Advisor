@@ -502,7 +502,7 @@ def main():
             schedule = RunSchedule(INTERVAL)
             if not args.once:
                 start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,
-                                bool(manager.llm_key), schedule, os.getenv("KICK_UI_CONTROL_TOKEN", "").strip())
+                                manager.llm_key, schedule, os.getenv("KICK_UI_CONTROL_TOKEN", "").strip())
             LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten", live, league, INTERVAL // 60)
             forecast_worker = None
             github_forecast = league == "17735581" and bool(os.getenv("KICK_GITHUB_TOKEN", "").strip())

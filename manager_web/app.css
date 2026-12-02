@@ -60,3 +60,12 @@ dialog input { display: block; width: 100%; padding: 8px; margin: 6px 0 16px; }
 .table-limit th { position: sticky; top: 0; background: var(--panel); }
 #transfer-plan { list-style: none; padding: 0 12px; margin: 0 0 12px; border-radius: 8px; background: #102925; }
 #transfer-plan li:first-child { border-top: 0; }
+#chat-messages { display: grid; gap: 8px; max-height: 340px; }
+#chat-messages:not(:empty) { margin: 14px 0; }
+#chat-messages li { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #102925; }
+#chat-messages p { color: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+#chat-form input, #chat-form textarea { display: block; padding: 8px; margin: 6px 0 12px; border: 1px solid var(--line); border-radius: 8px; }
+#chat-form input { width: min(100%, 300px); }
+#chat-form textarea { width: 100%; resize: vertical; font: inherit; }
+#chat-status { margin-top: 10px; }
+.secondary-button { background: var(--panel); color: inherit; }

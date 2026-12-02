@@ -29,7 +29,7 @@ Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Lig
 
 ## Dashboard im Heimnetz
 
-Das Dashboard zeigt die geplante Elf, den letzten Markt- und Kaderstand, die Entscheidungsquelle und das Aktionsjournal. Es aktualisiert die Ansicht alle 15 Sekunden. Die Oberfläche dient der Anzeige. Sie benötigt keinen Zugriff auf die Kickbase- oder Gemini-Zugangsdaten.
+Das Dashboard zeigt die geplante Elf, den letzten Markt- und Kaderstand, die Entscheidungsquelle und das Aktionsjournal. Es aktualisiert die Ansicht alle 15 Sekunden. Die Kickbase- und Gemini-Zugangsdaten bleiben im Container.
 
 Setze in der `.env` die lokale IP des TrueNAS bei `KICK_UI_BIND` ein, zum Beispiel `KICK_UI_BIND=192.168.178.20`. Der Standard `127.0.0.1` ist nur vom NAS aus erreichbar. Nach dem Neubau und Start der App öffnest du `http://<TrueNAS-LAN-IP>:8787`. Wenn Port 8787 belegt ist, wähle einen freien Port über `KICK_UI_PORT`. Verwende die Oberfläche im privaten Netz. Sie hat keine eigene Anmeldung für öffentlichen Zugriff.
 
@@ -48,6 +48,12 @@ Beim ersten und dann jedem zweiten automatischen Durchlauf entscheiden die Spiel
 Setze `KICK_UI_CONTROL_TOKEN` in der lokalen `.env` auf einen eigenen zufälligen Zugriffscode. Einen solchen Code erzeugt `openssl rand -hex 16`. Nach erneuter Bereitstellung erscheint **Durchlauf starten**. Gib den Zugriffscode im Dialog ein und bestätige den Start. Verwende die private Dashboard-Verbindung.
 
 Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.
+
+## Gemini-Chat im Dashboard
+
+Der Chat wird verfügbar, sobald `KICK_GEMINI_API_KEY` und `KICK_UI_CONTROL_TOKEN` gesetzt sind. Gib im Abschnitt **Gemini-Chat** denselben Dashboard-Zugriffscode wie für den manuellen Start ein. Du kannst zum Beispiel nach auffälligen Marktwertprognosen oder Gründen für eine Transferentscheidung fragen.
+
+Mit jeder Frage erhält Gemini den letzten gespeicherten Stand deiner Liga, die jüngsten Läufe und Spielaktionen sowie bis zu drei vorherige Frage-Antwort-Paare. Der Chat hat ausschließlich lesenden Zugriff auf die Ligadaten. Das Gespräch bleibt im Browser-Tab und wird beim Neuladen geleert. Der Manager erlaubt bis zu acht Chat-Anfragen innerhalb von 24 Stunden, zusätzlich zu den 16 Anfragen für automatische Entscheidungen. Beide nutzen das API-Kontingent desselben Gemini-Projekts.
 
 ### Einsatzzeit-Schätzung für die Aufstellung
 

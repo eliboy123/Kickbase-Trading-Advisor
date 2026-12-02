@@ -125,6 +125,8 @@ function render(data) {
   set("source", last ? sourceNames[last.source] : "");
   const cadence = `Alle ${data.interval / 60} Minuten`;
   set("cadence", `${cadence} · ${data.llm_enabled ? "abwechselnd Spielregeln und Gemini" : "Gemini-Schlüssel fehlt"}`);
+  el("chat-form").hidden = !data.chat_enabled;
+  showNotice("chat-availability", data.chat_enabled ? "" : "Der Chat braucht einen Gemini-Schlüssel und einen Dashboard-Zugriffscode.");
 
   renderOverview(data);
   const transferPlan = el("transfer-plan");
@@ -236,6 +238,76 @@ el("manual-form").addEventListener("submit", async (event) => {
     if (el("manual-status").textContent === "Der Zugriffscode stimmt nicht.") {
       el("manual-run").disabled = false;
     }
+  }
+});
+
+const chatForm = el("chat-form");
+const chatQuestion = el("chat-question");
+const chatToken = el("chat-token");
+const chatSend = el("chat-send");
+const chatReset = el("chat-reset");
+let chatHistory = [];
+
+function renderChat(messages) {
+  const list = el("chat-messages");
+  list.replaceChildren(...messages.map((message) => {
+    const item = document.createElement("li");
+    const name = document.createElement("strong");
+    name.textContent = message.role === "user" ? "Du" : "Gemini";
+    const content = document.createElement("p");
+    content.textContent = message.text;
+    item.append(name, content);
+    return item;
+  }));
+  list.scrollTop = list.scrollHeight;
+}
+
+chatReset.addEventListener("click", () => {
+  chatHistory = [];
+  renderChat(chatHistory);
+  chatForm.reset();
+  chatReset.disabled = true;
+  showNotice("chat-status", "");
+  chatToken.focus();
+});
+
+chatForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const question = chatQuestion.value.trim();
+  const token = chatToken.value.trim();
+  if (!question || !token || chatSend.disabled) return;
+
+  const message = { role: "user", text: question };
+  chatSend.disabled = chatReset.disabled = chatQuestion.disabled = chatToken.disabled = true;
+  renderChat([...chatHistory, message]);
+  showNotice("chat-status", "Gemini antwortet …");
+  try {
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Kickbase-Control": token },
+      body: JSON.stringify({ messages: [...chatHistory.slice(-6), message] }),
+    });
+    const payload = (response.headers.get("content-type") ?? "").includes("application/json")
+      ? await response.json() : {};
+    if (response.ok && typeof payload.reply === "string") {
+      chatHistory.push(message, { role: "model", text: payload.reply });
+      chatQuestion.value = "";
+      showNotice("chat-status", "");
+    } else {
+      const errors = {
+        401: "Der Dashboard-Zugriffscode stimmt nicht.",
+        403: "Der Chat ist derzeit gesperrt.",
+        409: "Eine Gemini-Anfrage läuft bereits.",
+      };
+      showNotice("chat-status", payload.error ?? errors[response.status] ?? "Die Frage konnte nicht gesendet werden.");
+    }
+  } catch {
+    showNotice("chat-status", "Der Server ist gerade nicht erreichbar.");
+  } finally {
+    renderChat(chatHistory);
+    chatSend.disabled = chatQuestion.disabled = chatToken.disabled = false;
+    chatReset.disabled = !chatHistory.length;
+    (chatHistory.length ? chatQuestion : chatToken).focus();
   }
 });
 

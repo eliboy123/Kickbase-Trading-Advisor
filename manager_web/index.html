@@ -49,6 +49,23 @@
         <ol id="cycles"></ol>
       </section>
     </div>
+    <section class="panel activity" aria-labelledby="gemini-title">
+      <h2 id="gemini-title">Gemini-Chat</h2>
+      <p id="chat-availability" role="status">Chat-Verfügbarkeit wird geprüft.</p>
+      <form id="chat-form" hidden>
+        <p>Frage Gemini zum Kader, zu Transfers oder zu einer Entscheidung. Deine Fragen und der letzte gespeicherte Ligastand werden an Gemini gesendet.</p>
+        <ol id="chat-messages" role="log" aria-label="Gespräch mit Gemini" aria-live="polite"></ol>
+        <label for="chat-token">Dashboard-Zugriffscode</label>
+        <input id="chat-token" type="password" autocomplete="off" required>
+        <label for="chat-question">Deine Nachricht</label>
+        <textarea id="chat-question" rows="3" maxlength="1200" required placeholder="Warum hat der Manager im letzten Lauf keinen Spieler verkauft?"></textarea>
+        <div class="controls">
+          <button id="chat-send" type="submit">Senden</button>
+          <button id="chat-reset" class="secondary-button" type="button" disabled>Chat leeren</button>
+        </div>
+        <p id="chat-status" role="status" hidden></p>
+      </form>
+    </section>
     <div class="columns roster">
       <section class="panel">
         <h2>Aktuelle Startelf <span id="starter-count"></span></h2>
