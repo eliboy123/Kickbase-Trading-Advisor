@@ -3,7 +3,7 @@
 import argparse
 import csv
 from dataclasses import dataclass
-from datetime import datetime, time as local_time, timedelta
+from datetime import date, datetime, time as local_time, timedelta
 import fcntl
 import hashlib
 import json
@@ -22,6 +22,7 @@ import requests
 
 from kickbase_api.config import BASE_URL, get_json_with_token
 from kickbase_api.league import get_leagues_infos
+from kickbase_api.player import get_player_performance_entries
 from kickbase_api.user import get_budget, get_players_in_squad, login
 from manager_dashboard import start_dashboard
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
@@ -31,6 +32,8 @@ BID_SETTLEMENT_BUFFER = 45 * 60
 BERLIN = ZoneInfo("Europe/Berlin")
 QUIET_START = local_time(22, 30)
 QUIET_END = local_time(7, 30)
+PLAYING_TIME_REFRESH_BUDGET = 15
+PLAYING_TIME_RETRY_DELAY = 3600
 FORMATIONS = ((3, 4, 3), (3, 5, 2), (4, 3, 3), (4, 4, 2), (4, 5, 1),
               (5, 2, 3), (5, 3, 2), (5, 4, 1))
 LOG = logging.getLogger("kickbase_manager")
@@ -46,13 +49,43 @@ class Action:
     hold_seconds: int = 0
 
 
-def lineup_options(squad):
+def playing_time_estimate(entries, today):
+    minutes_by_date = {}
+    for match in entries:
+        try:
+            played_on = date.fromisoformat(match["md"][:10])
+            raw_minutes = match["mp"]
+            if type(raw_minutes) is int:
+                minutes = raw_minutes
+            elif isinstance(raw_minutes, str):
+                minutes = int(raw_minutes.strip().rstrip("'’"))
+            else:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        if played_on < today and minutes >= 0:
+            minutes_by_date[played_on] = minutes
+
+    recent = sorted(minutes_by_date, reverse=True)[:5]
+    if not recent:
+        return None, 0
+    return round(100 * sum(minutes_by_date[day] >= 60 for day in recent) / len(recent)), len(recent)
+
+
+def lineup_options(squad, playing_time=None):
+    playing_time = playing_time or {}
+
+    def weighted_points(player):
+        percentage, _ = playing_time.get(str(player["i"]), (None, 0))
+        average = player.get("ap") or 0
+        return average if percentage is None else average * percentage / 100
+
     by_position = {position: [] for position in range(1, 5)}
     for player in squad:
         if player.get("st") == 0 and player.get("pos") in by_position:
             by_position[player["pos"]].append(player)
     for players in by_position.values():
-        players.sort(key=lambda player: (player.get("ap") or 0, player["mv"]), reverse=True)
+        players.sort(key=lambda player: (weighted_points(player), player["mv"]), reverse=True)
 
     options = []
     for formation in FORMATIONS:
@@ -60,7 +93,7 @@ def lineup_options(squad):
         if all(len(by_position[pos]) >= count for pos, count in enumerate(counts, 1)):
             players = [player for pos, count in enumerate(counts, 1)
                        for player in by_position[pos][:count]]
-            score = sum(player.get("ap") or 0 for player in players)
+            score = round(sum(weighted_points(player) for player in players), 2)
             options.append((score, "-".join(map(str, formation)), players))
     return [
         ({"type": formation, "players": [str(player["i"]) for player in players]}, score)
@@ -226,7 +259,7 @@ class RunSchedule:
 
 
 class Manager:
-    def __init__(self, account, password, league, db, live, reserve, max_bid, target_size, forecast, llm_key=None):
+    def __init__(self, account, password, league, db, live, reserve, max_bid, target_size, forecast, llm_key=None, competition_id=1):
         self.account = account
         self.account_key = hashlib.sha256(account.casefold().encode()).hexdigest()
         self.password = password
@@ -238,6 +271,8 @@ class Manager:
         self.target_size = target_size
         self.forecast = forecast
         self.llm_key = llm_key
+        self.competition_id = competition_id
+        self.playing_time_retry_at = 0
         self.token = None
         self.base = f"{BASE_URL}/leagues/{quote(league, safe='')}"
         self.db.execute("""
@@ -255,7 +290,58 @@ class Manager:
                 PRIMARY KEY (account, league, number)
             )
         """)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS playing_time (
+                competition INTEGER NOT NULL, player TEXT NOT NULL, checked_on TEXT NOT NULL,
+                percentage INTEGER, games INTEGER NOT NULL,
+                PRIMARY KEY (competition, player)
+            )
+        """)
         self.db.commit()
+
+    def squad_playing_time(self, squad):
+        today = datetime.now(BERLIN).date()
+        day = today.isoformat()
+        stored = {
+            player: (checked_on, percentage, games)
+            for player, checked_on, percentage, games in self.db.execute("""
+                SELECT player, checked_on, percentage, games FROM playing_time WHERE competition = ?
+            """, (self.competition_id,))
+        }
+        eligible = [str(player["i"]) for player in squad
+                    if player.get("st") == 0 and player.get("pos") in range(1, 5)]
+        deadline = time.monotonic() + PLAYING_TIME_REFRESH_BUDGET
+        for player_id in dict.fromkeys(eligible):
+            if player_id in stored and stored[player_id][0] == day:
+                continue
+            if (time.monotonic() >= deadline or time.monotonic() < self.playing_time_retry_at
+                    or quiet_until(datetime.now(BERLIN))):
+                break
+            try:
+                entries = get_player_performance_entries(
+                    self.token, self.competition_id, quote(player_id, safe=""),
+                    retry_rate_limits=False, timeout=4,
+                )
+                percentage, games = playing_time_estimate(entries, today)
+            except requests.HTTPError as error:
+                if error.response is None or error.response.status_code != 404:
+                    self.playing_time_retry_at = time.monotonic() + PLAYING_TIME_RETRY_DELAY
+                    LOG.info("Einsatzzeit-Historie vorübergehend nicht verfügbar.")
+                    break
+                percentage, games = None, 0
+            except requests.RequestException:
+                self.playing_time_retry_at = time.monotonic() + PLAYING_TIME_RETRY_DELAY
+                LOG.info("Einsatzzeit-Historie vorübergehend nicht verfügbar.")
+                break
+            except (KeyError, TypeError, ValueError):
+                percentage, games = None, 0
+
+            stored[player_id] = (day, percentage, games)
+            self.db.execute("INSERT OR REPLACE INTO playing_time VALUES (?, ?, ?, ?, ?)",
+                            (self.competition_id, player_id, day, percentage, games))
+        self.db.commit()
+        return {pid: (stored[pid][1], stored[pid][2]) for pid in eligible
+                if pid in stored and stored[pid][0] == day and stored[pid][1] is not None}
 
     def record_cycle(self, number, **fields):
         # Column names come exclusively from internal call sites.
@@ -266,7 +352,7 @@ class Manager:
         )
         self.db.commit()
 
-    def reason(self, number, now, use_gemini, options, bids, sale, market, squad, available, forecast):
+    def reason(self, number, now, use_gemini, options, bids, sale, market, squad, available, forecast, playing_time):
         if not use_gemini:
             return 0, (0 if bids else -1), True
         source = "fallback"
@@ -287,8 +373,11 @@ class Manager:
                     pos: sum(player.get("pos") == pos and player.get("st") == 0 for player in squad)
                     for pos in range(1, 5)
                 },
-                "formations": [{"index": i, "shape": lineup["type"], "points": score}
-                               for i, (lineup, score) in enumerate(options)],
+                "formations": [
+                    {"index": i, "shape": lineup["type"], "points": score,
+                     "playing_time_pct": [playing_time.get(pid, (None, 0))[0] for pid in lineup["players"]]}
+                    for i, (lineup, score) in enumerate(options)
+                ],
                 "bids": [
                     {"index": i, "price": bid.amount,
                      "position": market_by_id[bid.key].get("pos"),
@@ -394,7 +483,9 @@ class Manager:
         if not isinstance(market, list) or not isinstance(squad, list) or not isinstance(current, dict):
             raise ValueError("Unerwartetes Format für Markt, Kader oder Aufstellung")
         listed = {str(item["i"]) for item in market}
-        options = lineup_options([player for player in squad if str(player["i"]) not in listed]) if budget >= 0 else []
+        lineup_pool = [player for player in squad if str(player["i"]) not in listed] if budget >= 0 else []
+        playing_time = self.squad_playing_time(lineup_pool)
+        options = lineup_options(lineup_pool, playing_time)
         lineup = options[0][0] if options else None
         active = self.pending(now)
         keys = {(kind, key) for kind, key, _ in active}
@@ -413,13 +504,15 @@ class Manager:
             LOG.info("Ruhephase begonnen. Die Entscheidung wird übersprungen.")
             return
         formation_index, bid_index, sell = self.reason(
-            number, now, use_gemini, options, bids, sale, market, squad, available, forecast
+            number, now, use_gemini, options, bids, sale, market, squad, available, forecast, playing_time
         )
         lineup = options[formation_index][0] if options else None
         self.record_cycle(number, snapshot=json.dumps({
             "market_count": len(market), "squad_count": len(squad),
             "available": available, "budget": budget, "locked_funds": locked_funds,
             "lineup": lineup,
+            "playing_time": {pid: {"percentage": percentage, "games": games}
+                             for pid, (percentage, games) in playing_time.items()},
             "players": {str(player["i"]): player.get("n") or player.get("ln") or str(player["i"])
                         for player in [*market, *squad]},
         }))
@@ -460,7 +553,8 @@ def main():
         reserve = int(os.getenv("KICK_RESERVE", "1000000"))
         max_bid = int(os.getenv("KICK_MAX_BID", "5000000"))
         target = int(os.getenv("KICK_TARGET_SQUAD", "15"))
-        if not all((account, password, league)) or min(reserve, max_bid) < 0 or target < 11:
+        competition_id = int(os.getenv("KICK_COMPETITION_ID", "1"))
+        if not all((account, password, league)) or min(reserve, max_bid) < 0 or target < 11 or competition_id < 1:
             raise ValueError("Account, Liga oder Handelsgrenzen sind ungültig")
     except (KeyError, ValueError) as error:
         parser.error(str(error))
@@ -472,7 +566,7 @@ def main():
             parser.error("Ein Manager verwendet dieses Datenverzeichnis bereits")
         with sqlite3.connect(data / "manager.sqlite3") as db:
             manager = Manager(account, password, league, db, live == "live", reserve,
-                              max_bid, target, data / "forecast.csv", os.getenv("KICK_GEMINI_API_KEY"))
+                              max_bid, target, data / "forecast.csv", os.getenv("KICK_GEMINI_API_KEY"), competition_id)
             schedule = RunSchedule(INTERVAL)
             if not args.once:
                 start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,

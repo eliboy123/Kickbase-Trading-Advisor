@@ -48,3 +48,9 @@ Beim ersten und dann jedem zweiten automatischen Durchlauf entscheiden die Spiel
 Setze `KICK_UI_CONTROL_TOKEN` in der lokalen `.env` auf einen eigenen zufälligen Zugriffscode. Einen solchen Code erzeugt `openssl rand -hex 16`. Nach erneuter Bereitstellung erscheint **Durchlauf starten**. Gib den Zugriffscode im Dialog ein und bestätige den Start. Verwende die private Dashboard-Verbindung.
 
 Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Während der Ruhephase ist der Startknopf deaktiviert. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.
+
+### Einsatzzeit-Schätzung für die Aufstellung
+
+Für verfügbare Kaderspieler nutzt der Manager die Leistungsdaten des Kickbase-Wettbewerbs. Der Anteil der letzten bis zu fünf erfassten Spieltage mit mindestens 60 Minuten gewichtet den bisherigen Punkteschnitt. Der aktuelle Spieltag und ungültige Minutenangaben bleiben außen vor. Fehlt die Historie, gilt der bisherige Punkteschnitt. Das Dashboard zeigt verfügbare Prozentwerte neben den geplanten Spielern. Gemini erhält dieselbe Schätzung und den gewichteten Wert für seine Formationsauswahl.
+
+Die Daten der Kandidaten werden pro Spieler und Tag im SQLite-Volume zwischengespeichert. Standard ist die Bundesliga (`KICK_COMPETITION_ID=1`).

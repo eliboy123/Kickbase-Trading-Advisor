@@ -17,7 +17,7 @@ def choose(api_key, context):
                 "Du betreust ein Fantasy-Fußballteam. Wähle ausschließlich aus den "
                 "nummerierten Optionen. Maximiere erwartete Punkte, berücksichtige "
                 "Positionsbedarf, Budget und Preis-Leistung. Die Formation mit den "
-                "meisten erwarteten Punkten ist normalerweise sinnvoll. "
+                "meisten nach Einsatzzeit gewichteten Punkten ist normalerweise sinnvoll. "
                 "Wähle -1 für kein Gebot oder, wenn keine Formation verfügbar ist, "
                 "für keine Aufstellung. Entscheide, ob die vorgeschlagene Verkaufsaktion "
                 "sinnvoll ist. Begründe die Entscheidung in einem kurzen deutschen Satz."

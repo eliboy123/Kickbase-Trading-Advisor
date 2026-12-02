@@ -59,7 +59,11 @@ function render(data) {
       for (const id of lineup.players.slice(start, start + count)) {
         const player = document.createElement("span");
         player.className = "player";
-        player.textContent = playerName(id);
+        const estimate = snapshot?.playing_time?.[id];
+        player.textContent = estimate ? `${playerName(id)} · ${estimate.percentage} %` : playerName(id);
+        if (estimate) {
+          player.title = `Anteil der Spiele mit mindestens 60 Minuten · ${estimate.games} Spiele erfasst`;
+        }
         row.appendChild(player);
       }
       pitch.appendChild(row);

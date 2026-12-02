@@ -5,14 +5,14 @@ from datetime import datetime, timezone
 
 BASE_URL = "https://api.kickbase.com/v4"
 
-def get_json_with_token(url, token):
+def get_json_with_token(url, token, *, retry_rate_limits=True, timeout=30):
     """Fetch JSON data with retry handling for rate limits."""
     headers = {"Authorization": f"Bearer {token}"}
 
-    for attempt in range(5):
-        resp = requests.get(url, headers=headers, timeout=30)
+    for attempt in range(5 if retry_rate_limits else 1):
+        resp = requests.get(url, headers=headers, timeout=timeout)
 
-        if resp.status_code == 429:
+        if resp.status_code == 429 and retry_rate_limits:
             retry_after = resp.headers.get("Retry-After")
             delay = min(60 * (2 ** attempt), 300)
 
