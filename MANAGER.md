@@ -54,3 +54,11 @@ Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entsche
 Für verfügbare Kaderspieler nutzt der Manager die Leistungsdaten des Kickbase-Wettbewerbs. Der Anteil der letzten bis zu fünf erfassten Spieltage mit mindestens 60 Minuten gewichtet den bisherigen Punkteschnitt. Der aktuelle Spieltag und ungültige Minutenangaben bleiben außen vor. Fehlt die Historie, gilt der bisherige Punkteschnitt. Das Dashboard zeigt verfügbare Prozentwerte neben den geplanten Spielern. Gemini erhält dieselbe Schätzung und den gewichteten Wert für seine Formationsauswahl.
 
 Die Daten der Kandidaten werden pro Spieler und Tag im SQLite-Volume zwischengespeichert. Standard ist die Bundesliga (`KICK_COMPETITION_ID=1`).
+
+### Kader, Markt und Transfers im Dashboard
+
+**Aktuelle Startelf** und **Bank** zeigen die in Kickbase gespeicherte Aufstellung. Die separate geplante Elf zeigt die Auswahl des Managers. Der Punkteschnitt verwendet bis zu fünf erfasste Spieltage vor dem aktuellen Kalendertag. Die Zahl der verfügbaren Spiele steht neben dem Schnitt.
+
+Der Transfermarkt zeigt den aktuellen Marktwert, den Angebotspreis und den geschätzten Marktwert für morgen. Eine aktuelle Prognose aus `forecast.csv` hat Vorrang. Wenn sie fehlt, wird der aktuelle Marktwert mit dem Median der letzten aufeinanderfolgenden Tagesänderungen fortgeschrieben. Bei zu wenig Historie bleibt die Anzeige leer. Diese Trend-Schätzung dient der Anzeige. Die Quelle steht pro Spieler in der Tabelle.
+
+Offene eigene Gebote werden aus den verfügbaren Kickbase-Angebotsdaten zugeordnet. Ein lokal erfasstes Gebot ohne Bestätigung im Markt ist entsprechend gekennzeichnet. Die Historie zeigt bis zu 100 eigene abgeschlossene Transfers aus der Kickbase-Aktivitätsliste. Die Datenansicht aktualisiert sich mit dem nächsten Manager-Durchlauf und zeigt den letzten Stand während der Ruhephase.

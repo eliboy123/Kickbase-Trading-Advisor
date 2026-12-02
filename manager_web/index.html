@@ -48,6 +48,48 @@
         <ol id="cycles"></ol>
       </section>
     </div>
+    <div class="columns roster">
+      <section class="panel">
+        <h2>Aktuelle Startelf <span id="starter-count"></span></h2>
+        <div class="scroll"><table>
+          <thead><tr><th>Spieler</th><th>Pos.</th><th>Ø Punkte · letzte 5</th></tr></thead>
+          <tbody id="starters"></tbody>
+        </table></div>
+      </section>
+      <section class="panel">
+        <h2>Bank <span id="bench-count"></span></h2>
+        <div class="scroll"><table>
+          <thead><tr><th>Spieler</th><th>Pos.</th><th>Ø Punkte · letzte 5</th></tr></thead>
+          <tbody id="bench"></tbody>
+        </table></div>
+      </section>
+    </div>
+    <section class="panel activity" aria-labelledby="market-heading">
+      <div class="section-heading">
+        <h2 id="market-heading">Aktueller Transfermarkt</h2>
+        <input id="market-filter" type="search" aria-label="Spieler auf dem Transfermarkt suchen" placeholder="Spieler suchen">
+      </div>
+      <div class="scroll table-limit"><table>
+        <thead><tr><th>Spieler</th><th>Marktwert</th><th>Angebotspreis</th><th>MW morgen</th><th>Änderung</th><th>Prognose</th></tr></thead>
+        <tbody id="market-inventory"></tbody>
+      </table></div>
+    </section>
+    <section class="panel activity">
+      <h2>Eigene Gebote</h2>
+      <p id="bid-coverage" hidden></p>
+      <div class="scroll"><table>
+        <thead><tr><th>Spieler</th><th>Betrag</th><th>Läuft ab</th><th>Status</th></tr></thead>
+        <tbody id="open-bids"></tbody>
+      </table></div>
+    </section>
+    <section class="panel activity">
+      <h2>Kauf- und Verkaufshistorie</h2>
+      <p id="history-status" hidden></p>
+      <div class="scroll table-limit"><table>
+        <thead><tr><th>Datum</th><th>Spieler</th><th>Transfer</th><th>Preis</th></tr></thead>
+        <tbody id="trades"></tbody>
+      </table></div>
+    </section>
     <section class="panel activity">
       <h2>Spielaktionen</h2>
       <div class="scroll"><table>

@@ -14,12 +14,11 @@ def get_player_id(token, competition_id, name):
 
     return player_id
 
-def get_player_market_value(token, competition_id, player_id, last_mv_values):
+def get_player_market_value(token, competition_id, player_id, last_mv_values, *, timeframe=365, **request_options):
     """Get the market value history of a player."""
 
-    timeframe = 365  # amount of last values to retrieve, min 92, max 365
     url = f"{BASE_URL}/competitions/{competition_id}/players/{player_id}/marketvalue/{timeframe}"
-    data = get_json_with_token(url, token)
+    data = get_json_with_token(url, token, **request_options)
 
     # get last last_mv_values market values
     market_values = [(item['dt'], item['mv']) for item in data['it'][-last_mv_values:]]

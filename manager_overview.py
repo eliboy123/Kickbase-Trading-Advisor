@@ -1,0 +1,242 @@
+"""Read-only Kickbase data displayed by the manager dashboard."""
+
+from datetime import date
+import json
+from statistics import median
+import time
+from urllib.parse import quote
+
+import requests
+
+from kickbase_api.config import BASE_URL, get_json_with_token
+from kickbase_api.player import get_player_market_value
+
+READ_ERRORS = (requests.RequestException, KeyError, TypeError, ValueError, OverflowError)
+OFFER_FIELDS = ("ofs", "offers")
+
+
+def player_name(item):
+    names = (part for part in (item.get("fn"), item.get("ln")) if isinstance(part, str))
+    return item.get("n") or " ".join(names).strip() or str(item["i"])
+
+
+def euro_amount(value):
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def actual_selection(payload, squad):
+    """Return IDs in Kickbase lineup order, or None for an unrecognized response."""
+    records = payload.get("it")
+    if isinstance(records, list) and all(isinstance(item, dict) for item in records) and any("lo" in item for item in records):
+        slots = []
+        for item in records:
+            player_id, slot = str(item.get("i") or ""), item.get("lo")
+            if player_id in ("", "0") or slot is None:
+                continue
+            if not str(slot).isdigit():
+                return None
+            slots.append((int(slot), player_id))
+        if len({slot for slot, _ in slots}) != len(slots):
+            return None
+        selected = [pid for _, pid in sorted(slots)]
+    else:
+        players = payload.get("players")
+        if not isinstance(players, list) or not all(type(pid) in (str, int) for pid in players):
+            return None
+        selected = [str(pid) for pid in players if str(pid) not in ("0", "")]
+    owned = {str(item["i"]) for item in squad}
+    if len(selected) > 11 or len(set(selected)) != len(selected) or not set(selected).issubset(owned):
+        return None
+    return selected
+
+
+def squad_view(payload, squad, form):
+    rows = {
+        str(item["i"]): {
+            "name": player_name(item), "position": item.get("pos"), "market_value": euro_amount(item.get("mv")),
+            "average_points": form.get(str(item["i"]), (None, 0))[0],
+            "games": form.get(str(item["i"]), (None, 0))[1],
+        }
+        for item in squad
+    }
+    selected = actual_selection(payload, squad)
+    if selected is None:
+        return {"starters": None, "bench": None}
+    return {
+        "starters": [rows[pid] for pid in selected],
+        "bench": [row for pid, row in rows.items() if pid not in selected],
+    }
+
+
+def trade_history(feed, own_name):
+    history = []
+    for entry in feed:
+        if entry.get("t") != 15:
+            continue
+        trade = entry.get("data") or {}
+        if own_name not in (trade.get("byr"), trade.get("slr")):
+            continue
+        history.append({
+            "date": entry.get("dt"), "name": trade.get("pn") or str(trade.get("pi") or "Unbekannt"),
+            "side": "buy" if trade.get("byr") == own_name else "sell", "amount": euro_amount(trade.get("trp")),
+        })
+    return sorted(history, key=lambda item: item["date"] or "", reverse=True)
+
+
+def next_day_trend(history, current_value, today):
+    values = {}
+    for item in history:
+        value = euro_amount(item["mv"])
+        day = date.fromisoformat(item["date"])
+        if value and day <= today:
+            values[day] = value
+    days = sorted(values)[-4:]
+    if len(days) < 3 or (today - days[-1]).days > 2:
+        return None
+    changes = [values[end] - values[start] for start, end in zip(days, days[1:])
+               if (end - start).days == 1]
+    return max(0, current_value + round(median(changes))) if len(changes) >= 2 else None
+
+
+def offer_list(payload):
+    for field in OFFER_FIELDS:
+        offers = payload.get(field)
+        if isinstance(offers, list) and all(isinstance(offer, dict) for offer in offers):
+            return offers
+    return None
+
+
+class Overview:
+    def __init__(self, db, scope, competition, base):
+        self.db = db
+        self.scope = scope
+        self.competition = competition
+        self.base = base
+        self.backoff_until = 0
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS overview_cache (
+                scope TEXT NOT NULL, resource TEXT NOT NULL, checked INTEGER NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY (scope, resource)
+            )
+        """)
+        self.db.commit()
+
+    def cached(self, resource, ttl, fetch, now, deadline, *, stale=False):
+        row = self.db.execute(
+            "SELECT checked, payload FROM overview_cache WHERE scope = ? AND resource = ?",
+            (self.scope, resource),
+        ).fetchone()
+        if row and now - row[0] < ttl:
+            return json.loads(row[1]), row[0]
+        if time.monotonic() < deadline and time.monotonic() >= self.backoff_until:
+            try:
+                payload = fetch()
+            except READ_ERRORS as error:
+                if isinstance(error, requests.RequestException) and (
+                    not isinstance(error, requests.HTTPError) or error.response is None
+                    or error.response.status_code == 429 or error.response.status_code >= 500
+                ):
+                    self.backoff_until = time.monotonic() + 600
+            else:
+                self.db.execute("INSERT OR REPLACE INTO overview_cache VALUES (?, ?, ?, ?)",
+                                (self.scope, resource, now, json.dumps(payload)))
+                return payload, now
+        return (json.loads(row[1]), row[0]) if row and stale else (None, None)
+
+    def collect(self, token, current, squad, market, form, forecast, active, today, now, *, fetch=True):
+        # Competing reads are bounded separately from the transfer decisions.
+        deadline = time.monotonic() + (10 if fetch else 0)
+
+        def get(url):
+            return get_json_with_token(url, token, retry_rate_limits=False, timeout=3)
+
+        def get_history(own_name):
+            feed = get(f"{self.base}/activitiesFeed?max=5000")["af"]
+            return {"rows": trade_history(feed, own_name)[:100], "partial": len(feed) >= 5000}
+
+        def get_owner():
+            own = get(f"{BASE_URL}/user/settings")["u"]
+            return {field: own.get(field) for field in ("i", "unm")}
+
+        owner, _ = self.cached("owner", 21600, get_owner, now, deadline)
+        owner = owner or {}
+        own_name = owner.get("unm")
+        history, history_at = (self.cached("trades", 600, lambda: get_history(own_name), now, deadline, stale=True)
+                               if own_name else (None, None))
+
+        bids = []
+        bids_partial = False
+        confirmed = set()
+        inventory = []
+        tracked = {pid: amount for kind, pid, amount in active if kind == "bid"}
+        for item in market:
+            pid = str(item["i"])
+            offers = offer_list(item)
+            if offers is None and (pid in tracked or item.get("ofc", 0)):
+                offers, _ = self.cached(
+                    f"offers:{pid}", 120,
+                    lambda: offer_list(get(f"{self.base}/players/{quote(pid, safe='')}/transfers")),
+                    now, deadline,
+                )
+            if offers is None and item.get("ofc") != 0:
+                bids_partial = True
+            for offer in offers or []:
+                bidder = offer.get("u") or offer.get("uoid")
+                is_own = ((bool(bidder) and owner.get("i") is not None and str(bidder) == str(owner["i"]))
+                          or (bool(own_name) and offer.get("unm") == own_name))
+                if not bidder and not offer.get("unm"):
+                    bids_partial = True
+                if is_own:
+                    confirmed.add(pid)
+                    bids.append({"player": player_name(item), "amount": euro_amount(offer.get("uop", offer.get("price"))),
+                                 "expires": item.get("exs"), "source": "kickbase"})
+            if pid in tracked and pid not in confirmed:
+                bids.append({"player": player_name(item), "amount": tracked[pid],
+                             "expires": item.get("exs"), "source": "journal"})
+
+            value = euro_amount(item.get("mv"))
+            inventory.append({
+                "id": pid, "name": player_name(item), "market_value": value,
+                "asking_price": euro_amount(item.get("prc", item.get("price"))),
+                "expires": item.get("exs"), "forecast": None, "forecast_source": None,
+            })
+        for row in inventory:
+            pid = row["id"]
+            if row["name"] == pid or row["market_value"] is None:
+                def get_details():
+                    item = get(f"{BASE_URL}/competitions/{self.competition}/players/{quote(pid, safe='')}")
+                    return {"name": player_name({"i": pid, **item}), "market_value": euro_amount(item.get("mv"))}
+
+                details, _ = self.cached(f"player:{self.competition}:{pid}", 3600, get_details, now, deadline)
+                if details:
+                    if row["name"] == pid:
+                        row["name"] = details["name"]
+                    if row["market_value"] is None:
+                        row["market_value"] = details["market_value"]
+            value = row["market_value"]
+            if not value:
+                continue
+            if pid in forecast:
+                row["forecast"] = max(0, value + round(forecast[pid]))
+                row["forecast_source"] = "advisor"
+                continue
+            estimate, _ = self.cached(
+                f"trend:{self.competition}:{pid}:{value}:{today}", 86400,
+                lambda: next_day_trend(get_player_market_value(
+                    token, self.competition, quote(pid, safe=""), 7,
+                    timeframe=92, retry_rate_limits=False, timeout=3,
+                ), value, today),
+                now, deadline,
+            )
+            if estimate is not None:
+                row["forecast"], row["forecast_source"] = estimate, "trend"
+        self.db.execute("DELETE FROM overview_cache WHERE scope = ? AND checked < ?",
+                        (self.scope, now - 7 * 86400))
+        self.db.commit()
+        return {
+            **squad_view(current, squad, form), "market": inventory, "bids": bids,
+            "bids_identified": bool(own_name or owner.get("i") is not None), "bids_partial": bids_partial,
+            "history": history, "history_at": history_at,
+        }

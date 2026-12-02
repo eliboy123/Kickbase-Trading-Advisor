@@ -11,6 +11,88 @@ const sourceNames = {
 const actionNames = { lineup: "Aufstellung", bid: "Gebot", list: "Einstellen", accept: "Angebot annehmen" };
 const states = { attempted: "Ausgang offen", sent: "Bestätigt", simulated: "Simuliert" };
 
+const pointsFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
+const positions = { 1: "TW", 2: "ABW", 3: "MF", 4: "ANG" };
+const money = (value) => Number.isFinite(value) ? euros.format(value) : "–";
+let displayedMarket = null;
+
+function fillTable(id, rows, columns, emptyMessage) {
+  const elements = rows.map((row) => {
+    const tr = document.createElement("tr");
+    for (const value of row) tr.insertCell().textContent = value ?? "–";
+    return tr;
+  });
+  if (!elements.length) {
+    const row = document.createElement("tr");
+    const cell = row.insertCell();
+    cell.colSpan = columns;
+    cell.textContent = emptyMessage;
+    elements.push(row);
+  }
+  el(id).replaceChildren(...elements);
+}
+
+function showNotice(id, text) {
+  set(id, text);
+  el(id).hidden = !text;
+}
+
+function renderMarket() {
+  const filter = el("market-filter").value.trim().toLocaleLowerCase("de");
+  const rows = (displayedMarket ?? [])
+    .filter((player) => String(player.name).toLocaleLowerCase("de").includes(filter))
+    .map((player) => {
+      const known = Number.isFinite(player.forecast) && Number.isFinite(player.market_value);
+      const change = known ? player.forecast - player.market_value : null;
+      return [
+        player.name, money(player.market_value), money(player.asking_price), money(player.forecast),
+        change === null ? "–" : (change > 0 ? "+" : "") + money(change),
+        { advisor: "Trading Advisor", trend: "Marktwert-Trend" }[player.forecast_source] ?? "Keine Daten"
+      ];
+    });
+  const empty = displayedMarket === null ? "Noch kein Marktstand verfügbar."
+    : filter ? "Keine Spieler gefunden." : "Der Transfermarkt ist leer.";
+  fillTable("market-inventory", rows, 6, empty);
+}
+
+function renderOverview(data) {
+  const overview = data.snapshot?.overview;
+  for (const [section, count] of [["starters", "starter-count"], ["bench", "bench-count"]]) {
+    const selection = overview?.[section];
+    set(count, Array.isArray(selection) ? selection.length : "");
+    const rows = (selection ?? []).map((player) => [
+      player.name, positions[player.position],
+      Number.isFinite(player.average_points) ? `${pointsFormat.format(player.average_points)} · ${player.games} Sp.` : "–"
+    ]);
+    const empty = selection == null ? "Aktuelle Aufstellung nicht eindeutig abrufbar."
+      : section === "starters" ? "Keine Spieler aufgestellt." : "Keine Spieler auf der Bank.";
+    fillTable(section, rows, 3, empty);
+  }
+  displayedMarket = overview?.market ?? null;
+  renderMarket();
+
+  const bids = overview?.bids ?? [];
+  fillTable("open-bids", bids.map((bid) => [
+    bid.player, money(bid.amount),
+    Number.isFinite(bid.expires) && data.snapshot_at ? formatDate(data.snapshot_at + bid.expires) : "–",
+    bid.source === "kickbase" ? "Offen laut Kickbase" : "Im Journal · offen unbestätigt"
+  ]), 4, overview?.bids_identified ? "Keine offenen Gebote gefunden." : "Gebote konnten noch nicht zugeordnet werden.");
+  showNotice("bid-coverage", overview?.bids_partial ? "Kickbase meldet Angebotsdaten teilweise unvollständig." : "");
+
+  const history = overview?.history;
+  fillTable("trades", (history?.rows ?? []).map((trade) => [
+    trade.date && Number.isFinite(Date.parse(trade.date)) ? formatDate(Date.parse(trade.date) / 1000) : "–",
+    trade.name, trade.side === "buy" ? "Kauf" : "Verkauf", money(trade.amount)
+  ]), 4, history ? "Keine abgeschlossenen Transfers gefunden." : "Transferhistorie noch nicht verfügbar.");
+  const historyNote = overview?.history_at ? `Abruf ${formatDate(overview.history_at)}` : "";
+  showNotice("history-status", [
+    historyNote, history?.rows?.length === 100 ? "Letzte 100 Transfers" : "",
+    history?.partial ? "Kickbase-Aktivitätsliste kann unvollständig sein" : ""
+  ].filter(Boolean).join(" · "));
+}
+
+el("market-filter").addEventListener("input", renderMarket);
+
 let requestInProgress = false;
 let latestCycle = 0;
 let manualAfter = null;
@@ -46,6 +128,7 @@ function render(data) {
     : `Alle ${data.interval / 60} Minuten`;
   set("cadence", `${cadence} · ${data.llm_enabled ? "abwechselnd Spielregeln und Gemini" : "Gemini-Schlüssel fehlt"}`);
 
+  renderOverview(data);
   const lineup = snapshot?.lineup;
   set("shape", lineup?.type ?? "");
   set("snapshot", snapshot ? `Stand ${formatDate(data.snapshot_at)}` : "");
