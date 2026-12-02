@@ -42,3 +42,9 @@ Hinterlege einen Schlüssel eines Gemini-API-Projekts ohne aktivierte Abrechnung
 Ungerade Durchläufe entscheiden anhand der Spielregeln. In geraden Durchläufen kann Gemini aus den geprüften Aufstellungen und Geboten wählen und die vorgeschlagene Verkaufsaktion bestätigen oder auslassen. Preis- und Kadergrenzen gelten weiterhin. Die Anfrage enthält nur die für diese Auswahl nötigen Spielwerte und nummerierten Optionen. Bei fehlendem Schlüssel, Limit, Zeitüberschreitung oder ungültiger Antwort laufen die Spielregeln weiter. Der Takt zählt im SQLite-Journal über Neustarts hinweg für dieselbe Liga und denselben Account.
 
 [Gemini API-Preise und Free Tier](https://ai.google.dev/gemini-api/docs/pricing) · [API-Schlüssel verwalten](https://aistudio.google.com/apikey)
+
+### Durchlauf per Knopf
+
+Setze `KICK_UI_CONTROL_TOKEN` in der lokalen `.env` auf einen eigenen zufälligen Zugriffscode. Einen solchen Code erzeugt `openssl rand -hex 16`. Nach erneuter Bereitstellung erscheint **Durchlauf starten**. Gib den Zugriffscode im Dialog ein und bestätige den Start. Verwende die private Dashboard-Verbindung.
+
+Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.

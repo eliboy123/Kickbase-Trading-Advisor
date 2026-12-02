@@ -1,6 +1,7 @@
-"""Read-only local HTTP dashboard for the manager's SQLite journal."""
+"""Local HTTP dashboard and authenticated manual run control."""
 
 from contextlib import closing
+from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -43,7 +44,7 @@ def read_status(database, account, league, mode, interval, llm_enabled):
     }
 
 
-def start_dashboard(database, account, league, mode, interval, llm_enabled):
+def start_dashboard(database, account, league, mode, interval, llm_enabled, schedule, control_token):
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(10)
@@ -52,10 +53,29 @@ def start_dashboard(database, account, league, mode, interval, llm_enabled):
         def log_message(self, *_):
             pass
 
+        def do_POST(self):
+            if urlsplit(self.path).path != "/api/run":
+                self.send_error(404)
+            elif not control_token:
+                self.send_error(403)
+            elif self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
+                self.send_error(403)
+            elif not compare_digest(self.headers.get("X-Kickbase-Control", "").encode(), control_token.encode()):
+                self.send_error(401)
+            elif not schedule.request():
+                self.send_error(409)
+            else:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
         def do_GET(self):
             path = urlsplit(self.path).path
             if path == "/api/status":
-                body = json.dumps(read_status(database, account, league, mode, interval, llm_enabled)).encode()
+                status = read_status(database, account, league, mode, interval, llm_enabled)
+                status["manual_enabled"] = bool(control_token)
+                status["busy"] = schedule.busy()
+                body = json.dumps(status).encode()
                 content_type = "application/json"
             elif path in FILES:
                 name, content_type = FILES[path]

@@ -11,8 +11,24 @@
   <main>
     <header>
       <div><p id="league"></p><h1>Kickbase Manager</h1></div>
-      <p class="badge" id="mode" role="status">Verbindung wird aufgebaut</p>
+      <div class="controls">
+        <p class="badge" id="mode" role="status">Verbindung wird aufgebaut</p>
+        <button id="manual-run" type="button" disabled hidden>Durchlauf starten</button>
+      </div>
     </header>
+    <p id="manual-status" role="status" hidden></p>
+    <dialog id="manual-dialog">
+      <form id="manual-form">
+        <h2>Durchlauf jetzt starten?</h2>
+        <p id="manual-confirmation"></p>
+        <label for="control-token">Zugriffscode</label>
+        <input id="control-token" type="password" autocomplete="off" required>
+        <div class="controls">
+          <button id="manual-cancel" type="button">Abbrechen</button>
+          <button type="submit">Jetzt starten</button>
+        </div>
+      </form>
+    </dialog>
     <div id="error" role="status" hidden></div>
     <section class="metrics" aria-label="Ligaübersicht">
       <article><span>Freies Budget</span><strong id="budget">–</strong></article>

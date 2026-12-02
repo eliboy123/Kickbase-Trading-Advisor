@@ -14,6 +14,7 @@ from pathlib import Path
 from statistics import median
 import sqlite3
 import time
+from threading import Condition
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -151,6 +152,45 @@ def plan_trades(market, squad, lineup, forecast, available, max_bid, target_size
     return [action for _, action in sorted(bids, key=lambda pair: pair[0], reverse=True)], sales
 
 
+class RunSchedule:
+    def __init__(self, interval):
+        self.interval = interval
+        self.deadline = time.monotonic()
+        self.condition = Condition()
+        self.running = False
+        self.pending = False
+
+    def request(self):
+        with self.condition:
+            if self.pending or self.running:
+                return False
+            self.pending = True
+            self.condition.notify()
+            return True
+
+    def busy(self):
+        with self.condition:
+            return self.pending or self.running
+
+    def wait(self):
+        with self.condition:
+            self.condition.wait_for(lambda: self.pending, timeout=max(0, self.deadline - time.monotonic()))
+            manual = self.pending and time.monotonic() < self.deadline
+            if manual:
+                self.pending = False
+            self.running = True
+            return manual
+
+    def finish(self, manual):
+        with self.condition:
+            if not manual:
+                self.deadline += self.interval
+                now = time.monotonic()
+                while self.deadline <= now:
+                    self.deadline += self.interval
+            self.running = False
+
+
 class Manager:
     def __init__(self, account, password, league, db, live, reserve, max_bid, target_size, forecast, llm_key=None):
         self.account = account
@@ -192,8 +232,8 @@ class Manager:
         )
         self.db.commit()
 
-    def reason(self, number, now, options, bids, sale, market, squad, available, forecast):
-        if number % 2:
+    def reason(self, number, now, use_gemini, options, bids, sale, market, squad, available, forecast):
+        if not use_gemini:
             return 0, (0 if bids else -1), True
         source = "fallback"
         explanation = "Gemini-Schlüssel fehlt."
@@ -276,24 +316,30 @@ class Manager:
         self.db.commit()
         LOG.info("sent %s %s", action.kind, action.key)
 
-    def cycle(self):
+    def cycle(self, manual=False):
         now = int(time.time())
-        number = self.db.execute("""
-            SELECT COALESCE(MAX(number), 0) + 1 FROM cycles WHERE account = ? AND league = ?
-        """, (self.account_key, self.league)).fetchone()[0]
+        number, scheduled_count = self.db.execute("""
+            SELECT COALESCE(MAX(number), 0) + 1,
+                   COUNT(CASE WHEN source != 'manual' THEN 1 END)
+            FROM cycles WHERE account = ? AND league = ?
+        """, (self.account_key, self.league)).fetchone()
+        use_gemini = not manual and scheduled_count % 2 == 1
+        source = "manual" if manual else "scheduled" if use_gemini else "rules"
+        if manual:
+            LOG.info("Manueller Durchlauf gestartet.")
         self.db.execute("""
             INSERT INTO cycles (account, league, number, started, state, source)
             VALUES (?, ?, ?, ?, 'running', ?)
-        """, (self.account_key, self.league, number, now, "rules" if number % 2 else "scheduled"))
+        """, (self.account_key, self.league, number, now, source))
         self.db.commit()
         try:
-            self.play_cycle(number, now)
+            self.play_cycle(number, now, use_gemini)
         except Exception:
             self.record_cycle(number, state="error")
             raise
         self.record_cycle(number, state="done")
 
-    def play_cycle(self, number, now):
+    def play_cycle(self, number, now, use_gemini):
         if self.token is None:
             self.connect()
         try:
@@ -327,7 +373,7 @@ class Manager:
         )
         sale = sales[0] if sales and not sale_in_progress else None
         formation_index, bid_index, sell = self.reason(
-            number, now, options, bids, sale, market, squad, available, forecast
+            number, now, use_gemini, options, bids, sale, market, squad, available, forecast
         )
         lineup = options[formation_index][0] if options else None
         self.record_cycle(number, snapshot=json.dumps({
@@ -387,24 +433,23 @@ def main():
         with sqlite3.connect(data / "manager.sqlite3") as db:
             manager = Manager(account, password, league, db, live == "live", reserve,
                               max_bid, target, data / "forecast.csv", os.getenv("KICK_GEMINI_API_KEY"))
+            schedule = RunSchedule(INTERVAL)
             if not args.once:
                 start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,
-                                bool(manager.llm_key))
+                                bool(manager.llm_key), schedule, os.getenv("KICK_UI_CONTROL_TOKEN", "").strip())
             LOG.info("Modus=%s, Liga=%s, Intervall=45 Minuten", live, league)
             while True:
-                started = time.monotonic()
+                manual = schedule.wait()
                 try:
-                    manager.cycle()
+                    manager.cycle(manual=manual)
                 except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError, RuntimeError) as error:
                     LOG.error("Zyklus abgebrochen: %s", error)
                     if args.once:
                         return 1
+                finally:
+                    schedule.finish(manual)
                 if args.once:
                     return 0
-                next_cycle = started + INTERVAL
-                while next_cycle <= time.monotonic():
-                    next_cycle += INTERVAL
-                time.sleep(next_cycle - time.monotonic())
 
 
 if __name__ == "__main__":

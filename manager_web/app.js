@@ -5,18 +5,37 @@ const euros = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR
 const formatTime = (time) => new Date(time * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" });
 const formatDate = (time) => new Date(time * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Berlin" });
 const sourceNames = {
-  rules: "Spielregeln", gemini: "Gemini", fallback: "Spielregeln · Ersatzlauf",
+  rules: "Spielregeln", manual: "Manuell · Spielregeln", gemini: "Gemini", fallback: "Spielregeln · Ersatzlauf",
   gemini_pending: "Gemini läuft", scheduled: "Gemini vorgesehen"
 };
 const actionNames = { lineup: "Aufstellung", bid: "Gebot", list: "Einstellen", accept: "Angebot annehmen" };
 const states = { attempted: "Ausgang offen", sent: "Bestätigt", simulated: "Simuliert" };
 
+let requestInProgress = false;
+let latestCycle = 0;
+let manualAfter = null;
+
 function render(data) {
   const snapshot = data.snapshot;
   const last = data.cycles[0];
+  latestCycle = last?.number ?? 0;
+  if (manualAfter !== null) {
+    const manual = data.cycles.find((cycle) => cycle.source === "manual" && cycle.number > manualAfter);
+    if (manual?.state === "done" || manual?.state === "error") {
+      set("manual-status", manual.state === "done"
+        ? "Manueller Durchlauf abgeschlossen."
+        : "Manueller Durchlauf abgebrochen. Details stehen im App-Log.");
+      manualAfter = null;
+    }
+  }
   const playerName = (id) => snapshot?.players[id] ?? id;
   set("league", `Liga ${data.league}`);
   set("mode", data.mode === "live" ? "Live-Betrieb" : "Testmodus");
+  set("manual-confirmation", data.mode === "live"
+    ? "Der Manager kann jetzt echte Aktionen in dieser Liga ausführen."
+    : "Der Manager protokolliert die geplanten Aktionen im Testmodus.");
+  el("manual-run").hidden = !data.manual_enabled;
+  el("manual-run").disabled = data.busy || requestInProgress;
   set("budget", snapshot ? euros.format(snapshot.available) : "–");
   set("market", snapshot?.market_count ?? "–");
   set("squad", snapshot?.squad_count ?? "–");
@@ -82,6 +101,41 @@ function render(data) {
   }
   el("actions").replaceChildren(...rows);
 }
+
+const dialog = el("manual-dialog");
+el("manual-run").addEventListener("click", () => dialog.showModal());
+el("manual-cancel").addEventListener("click", () => dialog.close());
+dialog.addEventListener("close", () => el("manual-form").reset());
+el("manual-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = el("control-token").value.trim();
+  const after = latestCycle;
+  dialog.close();
+  requestInProgress = true;
+  el("manual-run").disabled = true;
+  try {
+    const response = await fetch("/api/run", {
+      method: "POST",
+      headers: { "X-Kickbase-Control": token },
+    });
+    const messages = {
+      202: "Manueller Durchlauf angefordert.",
+      401: "Der Zugriffscode stimmt nicht.",
+      403: "Der manuelle Start ist für diese Seite gesperrt.",
+      409: "Ein Durchlauf läuft bereits oder wurde angefordert.",
+    };
+    if (response.status === 202) manualAfter = after;
+    set("manual-status", messages[response.status] ?? "Manueller Start fehlgeschlagen.");
+  } catch {
+    set("manual-status", "Der Server ist gerade nicht erreichbar.");
+  } finally {
+    el("manual-status").hidden = false;
+    requestInProgress = false;
+    if (el("manual-status").textContent === "Der Zugriffscode stimmt nicht.") {
+      el("manual-run").disabled = false;
+    }
+  }
+});
 
 async function refresh() {
   try {
