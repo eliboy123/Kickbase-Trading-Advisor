@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kickbase Manager</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p id="league"></p><h1>Kickbase Manager</h1></div>
+      <p class="badge" id="mode" role="status">Verbindung wird aufgebaut</p>
+    </header>
+    <div id="error" role="status" hidden></div>
+    <section class="metrics" aria-label="Ligaübersicht">
+      <article><span>Freies Budget</span><strong id="budget">–</strong></article>
+      <article><span>Transfermarkt</span><strong id="market">–</strong></article>
+      <article><span>Kader</span><strong id="squad">–</strong></article>
+      <article><span>Letzter Durchlauf</span><strong id="last">–</strong><small id="source"></small></article>
+    </section>
+    <div class="columns">
+      <section class="panel">
+        <h2>Geplante Aufstellung <span id="shape"></span></h2>
+        <div id="pitch"></div>
+        <p id="snapshot"></p>
+      </section>
+      <section class="panel">
+        <h2>Entscheidungen</h2>
+        <p id="cadence"></p>
+        <ol id="cycles"></ol>
+      </section>
+    </div>
+    <section class="panel activity">
+      <h2>Spielaktionen</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Zeit</th><th>Aktion</th><th>Spieler / Formation</th><th>Betrag</th><th>Status</th></tr></thead>
+        <tbody id="actions"></tbody>
+      </table></div>
+    </section>
+  </main>
+</body>
+</html>

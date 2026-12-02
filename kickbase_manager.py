@@ -22,6 +22,8 @@ import requests
 from kickbase_api.config import BASE_URL, get_json_with_token
 from kickbase_api.league import get_leagues_infos
 from kickbase_api.user import get_budget, get_players_in_squad, login
+from manager_dashboard import start_dashboard
+from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
 INTERVAL = 45 * 60
 BERLIN = ZoneInfo("Europe/Berlin")
@@ -40,7 +42,7 @@ class Action:
     hold_seconds: int = 0
 
 
-def lineup_for(squad):
+def lineup_options(squad):
     by_position = {position: [] for position in range(1, 5)}
     for player in squad:
         if player.get("st") == 0 and player.get("pos") in by_position:
@@ -56,11 +58,10 @@ def lineup_for(squad):
                        for player in by_position[pos][:count]]
             score = sum(player.get("ap") or 0 for player in players)
             options.append((score, "-".join(map(str, formation)), players))
-    if not options:
-        return None
-
-    _, formation, players = max(options, key=lambda option: option[0])
-    return {"type": formation, "players": [str(player["i"]) for player in players]}
+    return [
+        ({"type": formation, "players": [str(player["i"]) for player in players]}, score)
+        for score, formation, players in sorted(options, key=lambda option: option[0], reverse=True)
+    ]
 
 
 def load_forecast(path):
@@ -125,10 +126,10 @@ def plan_trades(market, squad, lineup, forecast, available, max_bid, target_size
             valid = [(price, offer_id) for price, offer_id in priced_offers
                      if type(price) is int and price >= floor and offer_id]
             if valid:
-                _, offer_id = max(valid, key=lambda offer: offer[0])
+                price, offer_id = max(valid, key=lambda offer: offer[0])
                 path = (f"market/{quote(player_id, safe='')}/offers/"
                         f"{quote(str(offer_id), safe='')}/accept")
-                sales.append(Action("accept", player_id, path, None,
+                sales.append(Action("accept", player_id, path, None, price,
                                     hold_seconds=3 * 86400))
                 break
 
@@ -144,14 +145,14 @@ def plan_trades(market, squad, lineup, forecast, available, max_bid, target_size
                 # /market/{playerId}/sell immediately sells to Kickbase.
                 if type(worst.get("mv")) is int and worst["mv"] > 0:
                     sales.append(Action("list", player_id, "market",
-                                        {"pi": player_id, "prc": worst["mv"]},
+                                        {"pi": player_id, "prc": worst["mv"]}, worst["mv"],
                                         hold_seconds=3 * 86400))
 
     return [action for _, action in sorted(bids, key=lambda pair: pair[0], reverse=True)], sales
 
 
 class Manager:
-    def __init__(self, account, password, league, db, live, reserve, max_bid, target_size, forecast):
+    def __init__(self, account, password, league, db, live, reserve, max_bid, target_size, forecast, llm_key=None):
         self.account = account
         self.account_key = hashlib.sha256(account.casefold().encode()).hexdigest()
         self.password = password
@@ -162,6 +163,7 @@ class Manager:
         self.max_bid = max_bid
         self.target_size = target_size
         self.forecast = forecast
+        self.llm_key = llm_key
         self.token = None
         self.base = f"{BASE_URL}/leagues/{quote(league, safe='')}"
         self.db.execute("""
@@ -171,7 +173,68 @@ class Manager:
                 state TEXT NOT NULL, amount INTEGER NOT NULL, until_at INTEGER NOT NULL
             )
         """)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS cycles (
+                account TEXT NOT NULL, league TEXT NOT NULL, number INTEGER NOT NULL,
+                started INTEGER NOT NULL, state TEXT NOT NULL, source TEXT NOT NULL,
+                requested INTEGER NOT NULL DEFAULT 0, reason TEXT, snapshot TEXT,
+                PRIMARY KEY (account, league, number)
+            )
+        """)
         self.db.commit()
+
+    def record_cycle(self, number, **fields):
+        # Column names come exclusively from internal call sites.
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        self.db.execute(
+            f"UPDATE cycles SET {assignments} WHERE account = ? AND league = ? AND number = ?",
+            (*fields.values(), self.account_key, self.league, number),
+        )
+        self.db.commit()
+
+    def reason(self, number, now, options, bids, sale, market, squad, available, forecast):
+        if number % 2:
+            return 0, (0 if bids else -1), True
+        source = "fallback"
+        explanation = "Gemini-Schlüssel fehlt."
+        requests_today = self.db.execute(
+            "SELECT COUNT(*) FROM cycles WHERE requested = 1 AND started > ?", (now - 86400,)
+        ).fetchone()[0]
+        if self.llm_key and requests_today >= DAILY_REQUEST_LIMIT:
+            explanation = "Tageslimit des Managers erreicht."
+        elif self.llm_key:
+            self.record_cycle(number, requested=1, source="gemini_pending")
+            market_by_id = {str(player["i"]): player for player in market}
+            context = {
+                "available_budget": available,
+                "squad_size": len(squad),
+                "target_size": self.target_size,
+                "positions_available": {
+                    pos: sum(player.get("pos") == pos and player.get("st") == 0 for player in squad)
+                    for pos in range(1, 5)
+                },
+                "formations": [{"index": i, "shape": lineup["type"], "points": score}
+                               for i, (lineup, score) in enumerate(options)],
+                "bids": [
+                    {"index": i, "price": bid.amount,
+                     "position": market_by_id[bid.key].get("pos"),
+                     "average_points": market_by_id[bid.key].get("ap"),
+                     "market_value": market_by_id[bid.key].get("mv"),
+                     "forecast_change": forecast.get(bid.key)}
+                    for i, bid in enumerate(bids)
+                ],
+                "sale": {"type": sale.kind, "amount": sale.amount} if sale else None,
+            }
+            try:
+                formation, bid, sell, explanation = choose(self.llm_key, context)
+                self.record_cycle(number, source="gemini", reason=explanation)
+                return formation, bid, sell
+            except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as error:
+                # The provider URL, key, and raw response are never passed to logs or the UI.
+                explanation = str(error) if str(error).startswith("Gemini HTTP ") else "Gemini nicht verfügbar oder Antwort ungültig."
+        self.record_cycle(number, source=source, reason=explanation)
+        LOG.info("Regelbasierter Ersatzlauf: %s", explanation)
+        return 0, (0 if bids else -1), True
 
     def connect(self):
         token = login(self.account, self.password)
@@ -214,9 +277,25 @@ class Manager:
         LOG.info("sent %s %s", action.kind, action.key)
 
     def cycle(self):
+        now = int(time.time())
+        number = self.db.execute("""
+            SELECT COALESCE(MAX(number), 0) + 1 FROM cycles WHERE account = ? AND league = ?
+        """, (self.account_key, self.league)).fetchone()[0]
+        self.db.execute("""
+            INSERT INTO cycles (account, league, number, started, state, source)
+            VALUES (?, ?, ?, ?, 'running', ?)
+        """, (self.account_key, self.league, number, now, "rules" if number % 2 else "scheduled"))
+        self.db.commit()
+        try:
+            self.play_cycle(number, now)
+        except Exception:
+            self.record_cycle(number, state="error")
+            raise
+        self.record_cycle(number, state="done")
+
+    def play_cycle(self, number, now):
         if self.token is None:
             self.connect()
-        now = int(time.time())
         try:
             market = get_json_with_token(f"{self.base}/market", self.token)["it"]
             squad = get_players_in_squad(self.token, self.league)["it"]
@@ -232,13 +311,32 @@ class Manager:
         if not isinstance(market, list) or not isinstance(squad, list) or not isinstance(current, dict):
             raise ValueError("Unerwartetes Format für Markt, Kader oder Aufstellung")
         listed = {str(item["i"]) for item in market}
-        lineup = lineup_for([player for player in squad if str(player["i"]) not in listed])
+        options = lineup_options([player for player in squad if str(player["i"]) not in listed]) if budget >= 0 else []
+        lineup = options[0][0] if options else None
         active = self.pending(now)
         keys = {(kind, key) for kind, key, _ in active}
         locked_funds = sum(amount for kind, _, amount in active if kind == "bid")
         available = max(0, budget - self.reserve - locked_funds)
-        bids, sales = plan_trades(market, squad, lineup if budget >= 0 else None, load_forecast(self.forecast),
-                                 available, self.max_bid, self.target_size)
+        forecast = load_forecast(self.forecast)
+        bids, sales = plan_trades(market, squad, lineup, forecast, available, self.max_bid, self.target_size)
+        bids = ([] if locked_funds else [bid for bid in bids if ("bid", bid.key) not in keys])[:8]
+        owned = {str(player["i"]) for player in squad}
+        sale_in_progress = any(
+            key in owned and (kind == "accept" or (kind == "list" and key not in listed))
+            for kind, key in keys
+        )
+        sale = sales[0] if sales and not sale_in_progress else None
+        formation_index, bid_index, sell = self.reason(
+            number, now, options, bids, sale, market, squad, available, forecast
+        )
+        lineup = options[formation_index][0] if options else None
+        self.record_cycle(number, snapshot=json.dumps({
+            "market_count": len(market), "squad_count": len(squad),
+            "available": available, "budget": budget, "locked_funds": locked_funds,
+            "lineup": lineup,
+            "players": {str(player["i"]): player.get("n") or player.get("ln") or str(player["i"])
+                        for player in [*market, *squad]},
+        }))
         if lineup and budget >= 0:
             current_players = current.get("players")
             if isinstance(current_players, list) and all(isinstance(p, (str, int)) for p in current_players):
@@ -250,19 +348,10 @@ class Manager:
                 if ("lineup", key) not in keys:
                     self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=INTERVAL), now)
 
-        # One outstanding bid keeps the roster and budget reservations easy to reconcile.
-        if not locked_funds:
-            for bid in bids:
-                if ("bid", bid.key) not in keys:
-                    self.execute(bid, now)
-                    break
-        owned = {str(player["i"]) for player in squad}
-        sale_in_progress = any(
-            key in owned and (kind == "accept" or (kind == "list" and key not in listed))
-            for kind, key in keys
-        )
-        if sales and not sale_in_progress:
-            self.execute(sales[0], now)
+        if bid_index >= 0:
+            self.execute(bids[bid_index], now)
+        if sale and sell and lineup and sale.key not in lineup["players"]:
+            self.execute(sale, now)
         LOG.info("Zyklus abgeschlossen: Markt=%d, Kader=%d, freies Budget=%d",
                  len(market), len(squad), available)
 
@@ -297,7 +386,10 @@ def main():
             parser.error("Ein Manager verwendet dieses Datenverzeichnis bereits")
         with sqlite3.connect(data / "manager.sqlite3") as db:
             manager = Manager(account, password, league, db, live == "live", reserve,
-                              max_bid, target, data / "forecast.csv")
+                              max_bid, target, data / "forecast.csv", os.getenv("KICK_GEMINI_API_KEY"))
+            if not args.once:
+                start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,
+                                bool(manager.llm_key))
             LOG.info("Modus=%s, Liga=%s, Intervall=45 Minuten", live, league)
             while True:
                 started = time.monotonic()

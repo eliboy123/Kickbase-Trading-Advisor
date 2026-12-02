@@ -1,10 +1,13 @@
 services:
   kickbase:
+    image: kickbase-manager:local
     build:
       context: .
       dockerfile: Dockerfile.manager
     restart: unless-stopped
     env_file: .env
+    ports:
+      - "${KICK_UI_BIND:-127.0.0.1}:${KICK_UI_PORT:-8787}:8080"
     volumes:
       - manager-data:/data
 volumes:

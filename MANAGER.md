@@ -26,3 +26,19 @@ Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Lig
 - Nach einem nicht eindeutig bestätigten Schreibaufruf hält das Journal das Gebot oder die Aktion für die jeweilige Sperrzeit zurück. Prüfe dann den tatsächlichen Stand in Kickbase. Die App verwendet die in der [Community-Dokumentation](https://kevinskyba.github.io/kickbase-api-doc/) beschriebenen API-Aufrufe.
 
 [TrueNAS-Dokumentation für Custom Apps](https://www.truenas.com/docs/scale/apps/installcustomappscreens/)
+
+## Dashboard im Heimnetz
+
+Das Dashboard zeigt die geplante Elf, den letzten Markt- und Kaderstand, die Entscheidungsquelle und das Aktionsjournal. Es aktualisiert die Ansicht alle 15 Sekunden. Die Oberfläche dient der Anzeige. Sie benötigt keinen Zugriff auf die Kickbase- oder Gemini-Zugangsdaten.
+
+Setze in der `.env` die lokale IP des TrueNAS bei `KICK_UI_BIND` ein, zum Beispiel `KICK_UI_BIND=192.168.178.20`. Der Standard `127.0.0.1` ist nur vom NAS aus erreichbar. Nach dem Neubau und Start der App öffnest du `http://<TrueNAS-LAN-IP>:8787`. Wenn Port 8787 belegt ist, wähle einen freien Port über `KICK_UI_PORT`. Verwende die Oberfläche im privaten Netz. Sie hat keine eigene Anmeldung für öffentlichen Zugriff.
+
+Wenn die App schon installiert ist, aktualisiere den Branch mit `sudo git pull --ff-only` im Verzeichnis `/mnt/Elias/App-Storage/KickbaseManager/code`. Baue anschließend das lokale Image mit `sudo docker compose -f compose.manager.yaml build` im Checkout und speichere die App-Konfiguration in TrueNAS erneut, damit die App die neue Version und die Port-Einstellung übernimmt. Das SQLite-Volume bleibt dabei bestehen. Bei einer per Shell verwalteten Installation kannst du `sudo docker compose -f compose.manager.yaml up -d --build` im Checkout ausführen.
+
+## Gemini für jeden zweiten Durchlauf
+
+Hinterlege einen Schlüssel eines Gemini-API-Projekts ohne aktivierte Abrechnung als `KICK_GEMINI_API_KEY` in der lokalen `.env`. Der Manager nutzt Gemini 3.1 Flash-Lite. Free-Tier-Verfügbarkeit und Projektlimits können sich ändern und sind in Google AI Studio einsehbar. Das Manager-Journal begrenzt die Anfragen zusätzlich auf 16 innerhalb von 24 Stunden. Aktiviere keine Abrechnung, wenn ausschließlich kostenlose Nutzung gewünscht ist.
+
+Ungerade Durchläufe entscheiden anhand der Spielregeln. In geraden Durchläufen kann Gemini aus den geprüften Aufstellungen und Geboten wählen und die vorgeschlagene Verkaufsaktion bestätigen oder auslassen. Preis- und Kadergrenzen gelten weiterhin. Die Anfrage enthält nur die für diese Auswahl nötigen Spielwerte und nummerierten Optionen. Bei fehlendem Schlüssel, Limit, Zeitüberschreitung oder ungültiger Antwort laufen die Spielregeln weiter. Der Takt zählt im SQLite-Journal über Neustarts hinweg für dieselbe Liga und denselben Account.
+
+[Gemini API-Preise und Free Tier](https://ai.google.dev/gemini-api/docs/pricing) · [API-Schlüssel verwalten](https://aistudio.google.com/apikey)
