@@ -58,3 +58,5 @@ dialog input { display: block; width: 100%; padding: 8px; margin: 6px 0 16px; }
 .section-heading input { width: min(100%, 255px); padding: 8px 10px; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 8px; }
 .table-limit { max-height: 480px; overflow: auto; }
 .table-limit th { position: sticky; top: 0; background: var(--panel); }
+#transfer-plan { list-style: none; padding: 0 12px; margin: 0 0 12px; border-radius: 8px; background: #102925; }
+#transfer-plan li:first-child { border-top: 0; }

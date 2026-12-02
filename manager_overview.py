@@ -145,7 +145,31 @@ class Overview:
                 return payload, now
         return (json.loads(row[1]), row[0]) if row and stale else (None, None)
 
-    def collect(self, token, current, squad, market, form, forecast, active, today, now, *, fetch=True):
+    def forecasts(self, token, players, advisor, today, now, *, seconds=10):
+        deadline = time.monotonic() + seconds
+        forecasts = {}
+        for player in players:
+            pid = str(player["i"])
+            value = euro_amount(player.get("mv"))
+            if not value:
+                continue
+            if pid in advisor:
+                forecasts[pid] = (round(advisor[pid]), "advisor")
+                continue
+            estimate, _ = self.cached(
+                f"trend:{self.competition}:{pid}:{value}:{today}", 86400,
+                lambda: next_day_trend(get_player_market_value(
+                    token, self.competition, quote(pid, safe=""), 7,
+                    timeframe=92, retry_rate_limits=False, timeout=3,
+                ), value, today),
+                now, deadline,
+            )
+            if estimate is not None:
+                forecasts[pid] = (estimate - value, "trend")
+        self.db.commit()
+        return forecasts
+
+    def collect(self, token, current, squad, market, form, forecasts, active, now, *, fetch=True, sale_offers=None):
         # Competing reads are bounded separately from the transfer decisions.
         deadline = time.monotonic() + (10 if fetch else 0)
 
@@ -171,15 +195,22 @@ class Overview:
         confirmed = set()
         inventory = []
         tracked = {pid: amount for kind, pid, amount in active if kind == "bid"}
+        owned = {str(item["i"]) for item in squad}
         for item in market:
             pid = str(item["i"])
             offers = offer_list(item)
-            if offers is None and (pid in tracked or item.get("ofc", 0)):
-                offers, _ = self.cached(
+            if (offers is None and (pid in tracked or item.get("ofc", 0))) or (sale_offers is not None and pid in owned and not offers):
+                detailed_offers, _ = self.cached(
                     f"offers:{pid}", 120,
                     lambda: offer_list(get(f"{self.base}/players/{quote(pid, safe='')}/transfers")),
                     now, deadline,
                 )
+                if detailed_offers is not None:
+                    offers = detailed_offers
+            if pid in owned:
+                if sale_offers is not None and offers is not None:
+                    sale_offers[pid] = offers
+                offers = []
             if offers is None and item.get("ofc") != 0:
                 bids_partial = True
             for offer in offers or []:
@@ -190,10 +221,10 @@ class Overview:
                     bids_partial = True
                 if is_own:
                     confirmed.add(pid)
-                    bids.append({"player": player_name(item), "amount": euro_amount(offer.get("uop", offer.get("price"))),
+                    bids.append({"id": pid, "player": player_name(item), "amount": euro_amount(offer.get("uop", offer.get("price"))),
                                  "expires": item.get("exs"), "source": "kickbase"})
             if pid in tracked and pid not in confirmed:
-                bids.append({"player": player_name(item), "amount": tracked[pid],
+                bids.append({"id": pid, "player": player_name(item), "amount": tracked[pid],
                              "expires": item.get("exs"), "source": "journal"})
 
             value = euro_amount(item.get("mv"))
@@ -216,22 +247,9 @@ class Overview:
                     if row["market_value"] is None:
                         row["market_value"] = details["market_value"]
             value = row["market_value"]
-            if not value:
-                continue
-            if pid in forecast:
-                row["forecast"] = max(0, value + round(forecast[pid]))
-                row["forecast_source"] = "advisor"
-                continue
-            estimate, _ = self.cached(
-                f"trend:{self.competition}:{pid}:{value}:{today}", 86400,
-                lambda: next_day_trend(get_player_market_value(
-                    token, self.competition, quote(pid, safe=""), 7,
-                    timeframe=92, retry_rate_limits=False, timeout=3,
-                ), value, today),
-                now, deadline,
-            )
-            if estimate is not None:
-                row["forecast"], row["forecast_source"] = estimate, "trend"
+            change, source = forecasts.get(pid, (None, None))
+            if value is not None and change is not None:
+                row["forecast"], row["forecast_source"] = max(0, value + change), source
         self.db.execute("DELETE FROM overview_cache WHERE scope = ? AND checked < ?",
                         (self.scope, now - 7 * 86400))
         self.db.commit()

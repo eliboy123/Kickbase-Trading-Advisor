@@ -15,12 +15,14 @@ def choose(api_key, context):
         json={
             "systemInstruction": {"parts": [{"text": (
                 "Du betreust ein Fantasy-Fußballteam. Wähle ausschließlich aus den "
-                "nummerierten Optionen. Maximiere erwartete Punkte, berücksichtige "
-                "Positionsbedarf, Budget und Preis-Leistung. Die Formation mit den "
-                "meisten nach Einsatzzeit gewichteten Punkten ist normalerweise sinnvoll. "
-                "Wähle -1 für kein Gebot oder, wenn keine Formation verfügbar ist, "
-                "für keine Aufstellung. Entscheide, ob die vorgeschlagene Verkaufsaktion "
-                "sinnvoll ist. Begründe die Entscheidung in einem kurzen deutschen Satz."
+                "nummerierten, bereits geprüften Optionen. Die Gebote sind nach Gesamtbewertung sortiert; "
+                "die Gewichte und Beiträge stehen im Kontext. Bevorzuge eine vollständige Elf und danach "
+                "höheren Punktgewinn in der Startelf. Niedrige Preise sind nur ein kleiner Zusatzvorteil. "
+                "Unbekannte Werte sind keine schlechten Beobachtungen. Bevorzuge bei Verkäufen länger "
+                "ausfallende Spieler, schwache Bankspieler mit sinkendem Marktwert und gute Angebote für "
+                "solche Spieler. Vermeide Verkäufe ohne sachliches Signal. Zähle erwartete Erlöse erst nach "
+                "dem Verkauf zum Budget. Wähle -1 für kein Gebot, keinen Verkauf oder bei fehlenden "
+                "Formationen. Begründe die Wahl in einem kurzen deutschen Satz."
             )}]},
             "contents": [{"parts": [{"text": json.dumps(context, ensure_ascii=False)}]}],
             "generationConfig": {
@@ -32,10 +34,10 @@ def choose(api_key, context):
                     "properties": {
                         "formation": {"type": "integer"},
                         "bid": {"type": "integer"},
-                        "sell": {"type": "boolean"},
+                        "sale": {"type": "integer"},
                         "reason": {"type": "string"},
                     },
-                    "required": ["formation", "bid", "sell", "reason"],
+                    "required": ["formation", "bid", "sale", "reason"],
                 },
             },
         },
@@ -49,11 +51,12 @@ def choose(api_key, context):
         raise ValueError("Gemini-Antwort unvollständig")
     parts = candidate["content"]["parts"]
     decision = json.loads("".join(part["text"] for part in parts if not part.get("thought")))
-    formation, bid, sell, reason = (decision[field] for field in ("formation", "bid", "sell", "reason"))
+    formation, bid, sale, reason = (decision[field] for field in ("formation", "bid", "sale", "reason"))
     formations = context["formations"]
     if (type(formation) is not int
             or (not 0 <= formation < len(formations) if formations else formation != -1)
             or type(bid) is not int or not -1 <= bid < len(context["bids"])
-            or type(sell) is not bool or not isinstance(reason, str) or not reason.strip()):
+            or type(sale) is not int or not -1 <= sale < len(context["sales"])
+            or not isinstance(reason, str) or not reason.strip()):
         raise ValueError("Gemini hat eine ungültige Aktion gewählt")
-    return formation, bid, sell, " ".join(reason.split())[:300]
+    return formation, bid, sale, " ".join(reason.split())[:300]

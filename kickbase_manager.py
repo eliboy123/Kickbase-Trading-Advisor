@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-from dataclasses import dataclass
 from datetime import date, datetime, time as local_time, timedelta
 import fcntl
 import hashlib
@@ -11,8 +10,9 @@ import logging
 import math
 import os
 from pathlib import Path
-from statistics import median
 import sqlite3
+import subprocess
+import sys
 import time
 from threading import Condition
 from urllib.parse import quote
@@ -25,29 +25,17 @@ from kickbase_api.league import get_leagues_infos
 from kickbase_api.player import get_player_performance_entries
 from kickbase_api.user import get_budget, get_players_in_squad, login
 from manager_dashboard import start_dashboard
-from manager_overview import Overview, actual_selection
+from manager_overview import Overview, actual_selection, player_name
+from manager_strategy import Action, BID_WEIGHTS, bid_options, lineup_options, market_candidates, sales_options
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
 INTERVAL = 10 * 60
-BID_SETTLEMENT_BUFFER = 45 * 60
 BERLIN = ZoneInfo("Europe/Berlin")
 QUIET_START = local_time(22, 30)
 QUIET_END = local_time(7, 30)
 PLAYING_TIME_REFRESH_BUDGET = 15
 PLAYING_TIME_RETRY_DELAY = 3600
-FORMATIONS = ((3, 4, 3), (3, 5, 2), (4, 3, 3), (4, 4, 2), (4, 5, 1),
-              (5, 2, 3), (5, 3, 2), (5, 4, 1))
 LOG = logging.getLogger("kickbase_manager")
-
-
-@dataclass(frozen=True)
-class Action:
-    kind: str
-    key: str
-    path: str
-    body: dict | None
-    amount: int = 0
-    hold_seconds: int = 0
 
 
 def playing_time_estimate(entries, today):
@@ -87,120 +75,23 @@ def recent_points(entries, today):
     return (round(sum(by_day[day] for day in days) / len(days), 1), len(days)) if days else (None, 0)
 
 
-def lineup_options(squad, playing_time=None):
-    playing_time = playing_time or {}
-
-    def weighted_points(player):
-        percentage, _ = playing_time.get(str(player["i"]), (None, 0))
-        average = player.get("ap") or 0
-        return average if percentage is None else average * percentage / 100
-
-    by_position = {position: [] for position in range(1, 5)}
-    for player in squad:
-        if player.get("st") == 0 and player.get("pos") in by_position:
-            by_position[player["pos"]].append(player)
-    for players in by_position.values():
-        players.sort(key=lambda player: (weighted_points(player), player["mv"]), reverse=True)
-
-    options = []
-    for formation in FORMATIONS:
-        counts = (1, *formation)
-        if all(len(by_position[pos]) >= count for pos, count in enumerate(counts, 1)):
-            players = [player for pos, count in enumerate(counts, 1)
-                       for player in by_position[pos][:count]]
-            score = round(sum(weighted_points(player) for player in players), 2)
-            options.append((score, "-".join(map(str, formation)), players))
-    return [
-        ({"type": formation, "players": [str(player["i"]) for player in players]}, score)
-        for score, formation, players in sorted(options, key=lambda option: option[0], reverse=True)
-    ]
-
-
 def load_forecast(path):
     if not path.is_file():
         return {}
     oldest = datetime.now(BERLIN).date() - timedelta(days=1)
+    forecast = {}
     with path.open(newline="") as file:
-        return {
-            row["player_id"]: float(row["predicted_mv_target"])
-            for row in csv.DictReader(file)
-            if datetime.fromisoformat(row["date"]).date() >= oldest
-            and math.isfinite(float(row["predicted_mv_target"]))
-        }
-
-
-def plan_trades(market, squad, lineup, forecast, available, max_bid, target_size):
-    owned = {str(player["i"]) for player in squad}
-    listed = {str(player["i"]) for player in market}
-    needs = {pos for pos, minimum in enumerate((1, 4, 4, 2), 1)
-             if sum(player.get("pos") == pos and player.get("st") == 0 for player in squad) < minimum}
-    bids = []
-    for player in market:
-        player_id = str(player["i"])
-        value = player.get("mv")
-        price = player.get("prc", player.get("price"))
-        expiry = player.get("exs")
-        average = player.get("ap") or 0
-        if player_id in owned or player.get("st") != 0 or player.get("pos") not in range(1, 5):
-            continue
-        if type(price) is not int or type(expiry) is not int or price <= 0 or expiry <= 0 or type(value) is not int or value <= 0:
-            continue
-        if player.get("ofs") or player.get("offers") or (player.get("ofc") or 0) > 0 or average <= 0:
-            continue
-        needed = player["pos"] in needs
-        if len(squad) >= target_size and (not needed or len(squad) >= target_size + 1):
-            continue
-        forecast_change = forecast.get(player_id, 0)
-        if forecast_change < -value * 0.02 and not needed:
-            continue
-        cap = value + min(max(int(forecast_change), 0), value // 50)
-        bid = max(price, value)
-        if bid <= min(cap, available, max_bid):
-            score = (needed, average * 1_000_000 / bid, forecast_change)
-            action = Action("bid", player_id, f"market/{quote(player_id, safe='')}/offers",
-                            {"price": bid}, bid, expiry + BID_SETTLEMENT_BUFFER)
-            bids.append((score, action))
-
-    sales = []
-    if lineup and len(squad) > target_size:
-        protected = set(lineup["players"])
-        squad_by_id = {str(player["i"]): player for player in squad}
-        for listing in market:
-            player_id = str(listing["i"])
-            if player_id not in owned - protected:
+        for row in csv.DictReader(file):
+            try:
+                day = datetime.fromisoformat(row["date"]).date()
+                change = float(row["predicted_mv_target"])
+                if oldest <= day <= datetime.now(BERLIN).date() and math.isfinite(change):
+                    pid = row["player_id"]
+                    if pid not in forecast or day >= forecast[pid][0]:
+                        forecast[pid] = (day, change)
+            except (KeyError, TypeError, ValueError):
                 continue
-            floor = max(1, squad_by_id[player_id]["mv"])
-            offers = listing.get("ofs", listing.get("offers")) or []
-            priced_offers = [
-                (offer.get("uop", offer.get("price")), offer.get("i", offer.get("id")))
-                for offer in offers if isinstance(offer, dict)
-            ]
-            valid = [(price, offer_id) for price, offer_id in priced_offers
-                     if type(price) is int and price >= floor and offer_id]
-            if valid:
-                price, offer_id = max(valid, key=lambda offer: offer[0])
-                path = (f"market/{quote(player_id, safe='')}/offers/"
-                        f"{quote(str(offer_id), safe='')}/accept")
-                sales.append(Action("accept", player_id, path, None, price,
-                                    hold_seconds=3 * 86400))
-                break
-
-    if not sales and lineup and len(squad) > target_size and len(owned & listed) < len(squad) - target_size:
-        protected = set(lineup["players"])
-        bench = [player for player in squad if str(player["i"]) not in protected | listed]
-        if bench:
-            typical_points = median(player.get("ap") or 0 for player in squad)
-            worst = min(bench, key=lambda player: (player.get("ap") or 0,
-                                                    forecast.get(str(player["i"]), 0)))
-            if (worst.get("ap") or 0) <= typical_points:
-                player_id = str(worst["i"])
-                # /market/{playerId}/sell immediately sells to Kickbase.
-                if type(worst.get("mv")) is int and worst["mv"] > 0:
-                    sales.append(Action("list", player_id, "market",
-                                        {"pi": player_id, "prc": worst["mv"]}, worst["mv"],
-                                        hold_seconds=3 * 86400))
-
-    return [action for _, action in sorted(bids, key=lambda pair: pair[0], reverse=True)], sales
+    return {pid: change for pid, (_, change) in forecast.items()}
 
 
 def quiet_until(now):
@@ -316,10 +207,16 @@ class Manager:
         if "average_points" not in columns:
             self.db.execute("ALTER TABLE playing_time ADD COLUMN average_points REAL")
             self.db.execute("ALTER TABLE playing_time ADD COLUMN point_games INTEGER")
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS injured_players (
+                account TEXT NOT NULL, league TEXT NOT NULL, player TEXT NOT NULL, since TEXT NOT NULL,
+                PRIMARY KEY (account, league, player)
+            )
+        """)
         self.db.commit()
         self.overview = Overview(db, f"{self.account_key}:{league}", competition_id, self.base)
 
-    def squad_form(self, squad):
+    def squad_form(self, squad, candidates=()):
         today = datetime.now(BERLIN).date()
         day = today.isoformat()
         stored = {
@@ -330,7 +227,7 @@ class Manager:
             """, (self.competition_id,))
         }
         # Fetch available starters first, followed by every other squad player for the dashboard.
-        eligible = [str(player["i"]) for player in sorted(squad, key=lambda player: player.get("st") != 0)]
+        eligible = [str(player["i"]) for player in [*sorted(squad, key=lambda player: player.get("st") != 0), *candidates]]
         deadline = time.monotonic() + PLAYING_TIME_REFRESH_BUDGET
         for player_id in dict.fromkeys(eligible):
             if player_id in stored and stored[player_id][0] == day and stored[player_id][4] is not None:
@@ -370,6 +267,23 @@ class Manager:
         points = {pid: (row[3], row[4]) for pid, row in fresh.items() if row[3] is not None}
         return playing_time, points
 
+    def injury_days(self, squad, today):
+        rows = self.db.execute("""
+            SELECT player, since FROM injured_players WHERE account = ? AND league = ?
+        """, (self.account_key, self.league)).fetchall()
+        current = {str(player["i"]) for player in squad
+                   if type(player.get("st")) is int and player["st"] >= 0 and player["st"] & (1 | 4)}
+        for pid, _ in rows:
+            if pid not in current:
+                self.db.execute("DELETE FROM injured_players WHERE account = ? AND league = ? AND player = ?",
+                                (self.account_key, self.league, pid))
+        since = {pid: date.fromisoformat(day) for pid, day in rows}
+        self.db.executemany("INSERT INTO injured_players VALUES (?, ?, ?, ?)", (
+            (self.account_key, self.league, pid, today.isoformat()) for pid in current - since.keys()
+        ))
+        self.db.commit()
+        return {pid: max(0, (today - since.get(pid, today)).days) for pid in current}
+
     def record_cycle(self, number, **fields):
         # Column names come exclusively from internal call sites.
         assignments = ", ".join(f"{key} = ?" for key in fields)
@@ -379,9 +293,9 @@ class Manager:
         )
         self.db.commit()
 
-    def reason(self, number, now, use_gemini, options, bids, sale, market, squad, available, forecast, playing_time):
+    def reason(self, number, now, use_gemini, options, bids, sales, squad, available, playing_time):
         if not use_gemini:
-            return 0, (0 if bids else -1), True
+            return 0, (0 if bids else -1), (0 if sales else -1)
         source = "fallback"
         explanation = "Gemini-Schlüssel fehlt."
         requests_today = self.db.execute(
@@ -391,7 +305,6 @@ class Manager:
             explanation = "Tageslimit des Managers erreicht."
         elif self.llm_key:
             self.record_cycle(number, requested=1, source="gemini_pending")
-            market_by_id = {str(player["i"]): player for player in market}
             context = {
                 "available_budget": available,
                 "squad_size": len(squad),
@@ -405,26 +318,21 @@ class Manager:
                      "playing_time_pct": [playing_time.get(pid, (None, 0))[0] for pid in lineup["players"]]}
                     for i, (lineup, score) in enumerate(options)
                 ],
-                "bids": [
-                    {"index": i, "price": bid.amount,
-                     "position": market_by_id[bid.key].get("pos"),
-                     "average_points": market_by_id[bid.key].get("ap"),
-                     "market_value": market_by_id[bid.key].get("mv"),
-                     "forecast_change": forecast.get(bid.key)}
-                    for i, bid in enumerate(bids)
-                ],
-                "sale": {"type": sale.kind, "amount": sale.amount} if sale else None,
+                "bid_weights": BID_WEIGHTS,
+                "bids": [{"index": i, **bid.metrics, "reason": bid.reason} for i, bid in enumerate(bids)],
+                "sales": [{"index": i, "action": sale.action.kind, "amount": sale.action.amount,
+                           **sale.metrics, "reason": sale.reason} for i, sale in enumerate(sales)],
             }
             try:
-                formation, bid, sell, explanation = choose(self.llm_key, context)
+                formation, bid, sale, explanation = choose(self.llm_key, context)
                 self.record_cycle(number, source="gemini", reason=explanation)
-                return formation, bid, sell
+                return formation, bid, sale
             except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as error:
                 # The provider URL, key, and raw response are never passed to logs or the UI.
                 explanation = str(error) if str(error).startswith("Gemini HTTP ") else "Gemini nicht verfügbar oder Antwort ungültig."
         self.record_cycle(number, source=source, reason=explanation)
         LOG.info("Regelbasierter Ersatzlauf: %s", explanation)
-        return 0, (0 if bids else -1), True
+        return 0, (0 if bids else -1), (0 if sales else -1)
 
     def connect(self):
         token = login(self.account, self.password)
@@ -510,34 +418,60 @@ class Manager:
         if not isinstance(market, list) or not isinstance(squad, list) or not isinstance(current, dict):
             raise ValueError("Unerwartetes Format für Markt, Kader oder Aufstellung")
         listed = {str(item["i"]) for item in market}
-        lineup_pool = [player for player in squad if str(player["i"]) not in listed] if budget >= 0 else []
-        playing_time, points = self.squad_form(squad)
-        options = lineup_options(lineup_pool, playing_time)
-        lineup = options[0][0] if options else None
+        owned = {str(item["i"]) for item in squad}
+        selectable = [player for player in squad if str(player["i"]) not in listed]
         active = self.pending(now)
         keys = {(kind, key) for kind, key, _ in active}
         locked_funds = sum(amount for kind, _, amount in active if kind == "bid")
         available = max(0, budget - self.reserve - locked_funds)
-        forecast = load_forecast(self.forecast)
-        bids, sales = plan_trades(market, squad, lineup, forecast, available, self.max_bid, self.target_size)
-        bids = ([] if locked_funds else [bid for bid in bids if ("bid", bid.key) not in keys])[:8]
-        owned = {str(player["i"]) for player in squad}
+        today = datetime.now(BERLIN).date()
+        advisor = load_forecast(self.forecast)
+        sale_offers = {}
+        forecasts = self.overview.forecasts(self.token, [*squad, *market], advisor, today, now)
+        overview = self.overview.collect(self.token, current, squad, market, {}, forecasts, active, now,
+                                         sale_offers=sale_offers)
+        own_bids = {bid["id"] for bid in overview["bids"] if bid["source"] == "kickbase"}
+        # Never make a second bid while one is already outstanding. Unknown contested listings remain ineligible.
+        candidates = [
+            player for player in market_candidates(market, owned, available, self.max_bid)
+            if overview["bids_identified"] and not overview["bids_partial"]
+            or not (player.get("ofs") or player.get("offers") or player.get("ofc"))
+        ] if not locked_funds and not own_bids else []
+        candidates.sort(key=lambda player: player.get("ap") or 0, reverse=True)
+        playing_time, points = self.squad_form(squad, candidates)
+        options = lineup_options(selectable, playing_time, points)
+        bids = bid_options(candidates, squad, selectable, options, points, playing_time, forecasts,
+                           available, self.max_bid, self.target_size)[:8] if budget >= 0 else []
         sale_in_progress = any(
             key in owned and (kind == "accept" or (kind == "list" and key not in listed))
             for kind, key in keys
         )
-        sale = sales[0] if sales and not sale_in_progress else None
+        injury_days = self.injury_days(squad, today)
+        sales = sales_options(market, squad, selectable, options, points, playing_time, forecasts,
+                              self.target_size, injury_days, sale_offers) if not sale_in_progress else []
+        sales = [sale for sale in sales if (sale.action.kind, sale.action.key) not in keys][:5]
         if quiet_until(datetime.now(BERLIN)):
             LOG.info("Ruhephase begonnen. Die Entscheidung wird übersprungen.")
             return
-        formation_index, bid_index, sell = self.reason(
-            number, now, use_gemini, options, bids, sale, market, squad, available, forecast, playing_time
+        # A negative balance leaves transfers available for recovery, but prevents lineup writes.
+        formation_options = options if budget >= 0 else []
+        formation_index, bid_index, sale_index = self.reason(
+            number, now, use_gemini, formation_options, bids, sales, squad, available, playing_time
         )
-        lineup = options[formation_index][0] if options else None
+        lineup = formation_options[formation_index][0] if formation_options else None
+        bid = bids[bid_index] if bid_index >= 0 else None
+        sale = sales[sale_index] if sale_index >= 0 else None
+        if sale and lineup and sale.action.key in lineup["players"]:
+            sale = None
+        names = {str(player["i"]): player_name(player) for player in [*market, *squad]}
         snapshot = {
             "market_count": len(market), "squad_count": len(squad),
             "available": available, "budget": budget, "locked_funds": locked_funds,
             "lineup": lineup,
+            "transfer_plan": [
+                {"kind": plan.action.kind, "player": names[plan.action.key], "reason": plan.reason, **plan.metrics}
+                for plan in (bid, sale) if plan
+            ],
             "playing_time": {pid: {"percentage": percentage, "games": games}
                              for pid, (percentage, games) in playing_time.items()},
             "players": {str(player["i"]): player.get("n") or player.get("ln") or str(player["i"])
@@ -552,16 +486,15 @@ class Manager:
                     if ("lineup", key) not in keys:
                         self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=INTERVAL), now)
 
-            if bid_index >= 0:
-                self.execute(bids[bid_index], now)
-            if sale and sell and lineup and sale.key not in lineup["players"]:
-                self.execute(sale, now)
+            for plan in (bid, sale):
+                if plan:
+                    LOG.info("Transferauswahl %s %s: %s", plan.action.kind, plan.action.key, plan.reason)
+                    self.execute(plan.action, now)
         finally:
             dashboard_time = datetime.now(BERLIN)
             snapshot["overview"] = self.overview.collect(
-                self.token, current, squad, market, points, forecast, self.pending(int(time.time())),
-                dashboard_time.date(), int(dashboard_time.timestamp()),
-                fetch=bool(self.token) and not quiet_until(dashboard_time),
+                self.token, current, squad, market, points, forecasts, self.pending(int(time.time())),
+                int(dashboard_time.timestamp()), fetch=False,
             )
             self.record_cycle(number, snapshot=json.dumps(snapshot))
         LOG.info("Zyklus abgeschlossen: Markt=%d, Kader=%d, freies Budget=%d",
@@ -606,6 +539,8 @@ def main():
                                 bool(manager.llm_key), schedule, os.getenv("KICK_UI_CONTROL_TOKEN", "").strip())
             LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten, Ruhephase=%s–%s Europe/Berlin",
                      live, league, INTERVAL // 60, QUIET_START.strftime("%H:%M"), QUIET_END.strftime("%H:%M"))
+            forecast_worker = None
+            forecast_enabled = not args.once and os.getenv("KICK_ADVISOR_FORECAST", "1") == "1"
             while True:
                 manual = schedule.wait(once=args.once)
                 if manual is None:
@@ -619,6 +554,17 @@ def main():
                         return 1
                 finally:
                     schedule.finish(manual)
+                if forecast_enabled and not quiet_until(datetime.now(BERLIN)):
+                    attempt = data / "advisor" / "last-attempt"
+                    attempted_today = attempt.is_file() and attempt.read_text() == datetime.now(BERLIN).date().isoformat()
+                    if not attempted_today and (forecast_worker is None or forecast_worker.poll() is not None):
+                        try:
+                            forecast_worker = subprocess.Popen(
+                                ["timeout", "45m", "nice", "-n", "10", sys.executable,
+                                 str(Path(__file__).resolve().with_name("manager_forecast.py")), str(manager.forecast)],
+                            )
+                        except OSError as error:
+                            LOG.warning("Advisor konnte nicht gestartet werden: %s", error)
                 if args.once:
                     return 0
 

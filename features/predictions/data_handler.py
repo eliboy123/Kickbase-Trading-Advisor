@@ -100,7 +100,7 @@ def check_if_data_reload_needed():
             return True
 
 
-def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, reload_data):
+def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, reload_data, *, workers=4):
     """Fetch player data and save to SQLite database if reload_data is needed"""
 
     if reload_data:
@@ -157,7 +157,7 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
                 return merged_df
 
             # Use ThreadPoolExecutor to parallelize player fetching
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
                 comp_dfs = list(executor.map(process_player, players))
             
             comp_final_df = pd.concat(

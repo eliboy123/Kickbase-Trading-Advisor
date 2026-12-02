@@ -129,6 +129,20 @@ function render(data) {
   set("cadence", `${cadence} · ${data.llm_enabled ? "abwechselnd Spielregeln und Gemini" : "Gemini-Schlüssel fehlt"}`);
 
   renderOverview(data);
+  const transferPlan = el("transfer-plan");
+  const plans = snapshot?.transfer_plan ?? [];
+  transferPlan.hidden = !plans.length;
+  transferPlan.replaceChildren(...plans.map((plan) => {
+    const row = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = `${actionNames[plan.kind]} · ${plan.player}`;
+    const detail = document.createElement("p");
+    const score = Number.isFinite(plan.score) ? `${pointsFormat.format(plan.score)}/100` : "";
+    const change = Number.isFinite(plan.forecast_change) ? `MW-Trend ${money(plan.forecast_change)}` : "";
+    detail.textContent = [plan.reason, score, change].filter(Boolean).join(" · ");
+    row.append(title, detail);
+    return row;
+  }));
   const lineup = snapshot?.lineup;
   set("shape", lineup?.type ?? "");
   set("snapshot", snapshot ? `Stand ${formatDate(data.snapshot_at)}` : "");
