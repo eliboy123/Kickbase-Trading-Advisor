@@ -25,6 +25,7 @@ from kickbase_api.league import get_leagues_infos
 from kickbase_api.player import get_player_performance_entries
 from kickbase_api.user import get_budget, get_players_in_squad, login
 from manager_dashboard import start_dashboard
+from manager_forecast import forecast_attempt_key
 from manager_overview import Overview, actual_selection, player_name
 from manager_strategy import Action, BID_WEIGHTS, bid_options, lineup_options, market_candidates, sales_options
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
@@ -556,7 +557,8 @@ def main():
                     schedule.finish(manual)
                 if forecast_enabled and not quiet_until(datetime.now(BERLIN)):
                     attempt = data / "advisor" / "last-attempt"
-                    attempted_today = attempt.is_file() and attempt.read_text() == datetime.now(BERLIN).date().isoformat()
+                    attempt_key = forecast_attempt_key(datetime.now(BERLIN).date())
+                    attempted_today = attempt.is_file() and attempt.read_text() == attempt_key
                     if not attempted_today and (forecast_worker is None or forecast_worker.poll() is not None):
                         try:
                             forecast_worker = subprocess.Popen(

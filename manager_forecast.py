@@ -7,6 +7,11 @@ import sys
 from zoneinfo import ZoneInfo
 
 
+def forecast_attempt_key(day):
+    # Bump when an existing daily failure needs a new attempt after deployment.
+    return f"{day}:2"
+
+
 def refresh(destination):
     from features.predictions.data_handler import (
         create_player_data_table, load_player_data_from_db, save_player_data_to_db,
@@ -45,10 +50,10 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     os.chdir(work)
     attempt = work / "last-attempt"
-    day = datetime.now(ZoneInfo("Europe/Berlin")).date().isoformat()
-    if attempt.is_file() and attempt.read_text() == day:
+    key = forecast_attempt_key(datetime.now(ZoneInfo("Europe/Berlin")).date())
+    if attempt.is_file() and attempt.read_text() == key:
         return 0
-    attempt.write_text(day)
+    attempt.write_text(key)
     print("Advisor: Marktwertprognose wird aktualisiert.")
     try:
         refresh(destination)
