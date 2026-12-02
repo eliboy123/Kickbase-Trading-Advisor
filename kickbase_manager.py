@@ -1,8 +1,8 @@
-"""Run a Kickbase league account on a daytime schedule."""
+"""Run a Kickbase league account on a ten-minute schedule."""
 
 import argparse
 import csv
-from datetime import date, datetime, time as local_time, timedelta
+from datetime import date, datetime, timedelta
 import fcntl
 import hashlib
 import json
@@ -33,8 +33,6 @@ from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
 INTERVAL = 10 * 60
 BERLIN = ZoneInfo("Europe/Berlin")
-QUIET_START = local_time(22, 30)
-QUIET_END = local_time(7, 30)
 PLAYING_TIME_REFRESH_BUDGET = 15
 PLAYING_TIME_RETRY_DELAY = 3600
 LOG = logging.getLogger("kickbase_manager")
@@ -96,16 +94,6 @@ def load_forecast(path):
     return {pid: change for pid, (_, change) in forecast.items()}
 
 
-def quiet_until(now):
-    if now.time() >= QUIET_START:
-        resume_date = now.date() + timedelta(days=1)
-    elif now.time() < QUIET_END:
-        resume_date = now.date()
-    else:
-        return None
-    return datetime.combine(resume_date, QUIET_END, BERLIN)
-
-
 class RunSchedule:
     def __init__(self, interval):
         self.interval = interval
@@ -116,36 +104,19 @@ class RunSchedule:
 
     def request(self):
         with self.condition:
-            if quiet_until(datetime.now(BERLIN)):
-                return "quiet"
             if self.pending or self.running:
                 return "busy"
             self.pending = True
             self.condition.notify()
             return "accepted"
 
-    def resume_at(self):
-        resume = quiet_until(datetime.now(BERLIN))
-        return int(resume.timestamp()) if resume else None
-
     def busy(self):
         with self.condition:
             return self.pending or self.running
 
-    def wait(self, once=False):
+    def wait(self):
         with self.condition:
             while True:
-                now = datetime.now(BERLIN)
-                resume = quiet_until(now)
-                if resume:
-                    self.pending = False
-                    if once:
-                        return None
-                    seconds = resume.timestamp() - now.timestamp()
-                    self.deadline = time.monotonic() + seconds
-                    self.condition.wait(timeout=min(60, seconds))
-                    continue
-
                 remaining = self.deadline - time.monotonic()
                 if remaining > 0 and not self.pending:
                     self.condition.wait(timeout=remaining)
@@ -234,8 +205,7 @@ class Manager:
         for player_id in dict.fromkeys(eligible):
             if player_id in stored and stored[player_id][0] == day and stored[player_id][4] is not None:
                 continue
-            if (time.monotonic() >= deadline or time.monotonic() < self.playing_time_retry_at
-                    or quiet_until(datetime.now(BERLIN))):
+            if time.monotonic() >= deadline or time.monotonic() < self.playing_time_retry_at:
                 break
             try:
                 entries = get_player_performance_entries(
@@ -352,9 +322,6 @@ class Manager:
         """, (self.account_key, self.league, now)).fetchall()
 
     def execute(self, action, now):
-        if quiet_until(datetime.now(BERLIN)):
-            LOG.info("Ruhephase begonnen: %s wird übersprungen.", action.kind)
-            return
         state = "attempted" if self.live else "simulated"
         cursor = self.db.execute("""
             INSERT INTO actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -452,9 +419,6 @@ class Manager:
         sales = sales_options(market, squad, selectable, options, points, playing_time, forecasts,
                               self.target_size, injury_days, sale_offers) if not sale_in_progress else []
         sales = [sale for sale in sales if (sale.action.kind, sale.action.key) not in keys][:5]
-        if quiet_until(datetime.now(BERLIN)):
-            LOG.info("Ruhephase begonnen. Die Entscheidung wird übersprungen.")
-            return
         # A negative balance leaves transfers available for recovery, but prevents lineup writes.
         formation_options = options if budget >= 0 else []
         formation_index, bid_index, sale_index = self.reason(
@@ -539,16 +503,12 @@ def main():
             if not args.once:
                 start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,
                                 bool(manager.llm_key), schedule, os.getenv("KICK_UI_CONTROL_TOKEN", "").strip())
-            LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten, Ruhephase=%s–%s Europe/Berlin",
-                     live, league, INTERVAL // 60, QUIET_START.strftime("%H:%M"), QUIET_END.strftime("%H:%M"))
+            LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten", live, league, INTERVAL // 60)
             forecast_worker = None
             github_forecast = league == "17735581" and bool(os.getenv("KICK_GITHUB_TOKEN", "").strip())
             forecast_enabled = not args.once and os.getenv("KICK_ADVISOR_FORECAST", "1") == "1"
             while True:
-                manual = schedule.wait(once=args.once)
-                if manual is None:
-                    LOG.info("Ruhephase aktiv. Durchlauf übersprungen.")
-                    return 0
+                manual = schedule.wait()
                 try:
                     manager.cycle(manual=manual)
                 except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError, RuntimeError) as error:
@@ -557,7 +517,7 @@ def main():
                         return 1
                 finally:
                     schedule.finish(manual)
-                if forecast_enabled and not quiet_until(datetime.now(BERLIN)):
+                if forecast_enabled:
                     today = datetime.now(BERLIN).date()
                     if github_forecast:
                         state = load_state(data / "github-forecast.json", today.isoformat())

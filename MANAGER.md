@@ -1,6 +1,6 @@
 # Kickbase-Manager auf TrueNAS SCALE
 
-Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Liga-ID. Zwischen 07:30 und 22:30 Uhr (Europe/Berlin) startet der erste Lauf sofort, danach alle 10 Minuten. Die Ruhephase endet um 07:30 Uhr. Nachts starten weder automatische noch manuelle Durchläufe. Ein Durchlauf, der vor der Ruhephase begonnen hat, sendet ab 22:30 Uhr keine neuen Spielaktionen. Der Container speichert Entscheidungen und laufende Gebote in SQLite unter `/data/manager.sqlite3`.
+Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Liga-ID. Der erste Lauf startet sofort, danach läuft der Manager rund um die Uhr alle 10 Minuten. Der Container speichert Entscheidungen und laufende Gebote in SQLite unter `/data/manager.sqlite3`.
 
 ## Installation
 
@@ -47,7 +47,7 @@ Beim ersten und dann jedem zweiten automatischen Durchlauf entscheiden die Spiel
 
 Setze `KICK_UI_CONTROL_TOKEN` in der lokalen `.env` auf einen eigenen zufälligen Zugriffscode. Einen solchen Code erzeugt `openssl rand -hex 16`. Nach erneuter Bereitstellung erscheint **Durchlauf starten**. Gib den Zugriffscode im Dialog ein und bestätige den Start. Verwende die private Dashboard-Verbindung.
 
-Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Während der Ruhephase ist der Startknopf deaktiviert. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.
+Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.
 
 ### Einsatzzeit-Schätzung für die Aufstellung
 
@@ -61,7 +61,7 @@ Die Daten der Kandidaten werden pro Spieler und Tag im SQLite-Volume zwischenges
 
 Der Transfermarkt zeigt den aktuellen Marktwert, den Angebotspreis und den geschätzten Marktwert für morgen. Eine aktuelle Prognose aus `forecast.csv` hat Vorrang. Wenn sie fehlt, wird der aktuelle Marktwert mit dem Median der letzten aufeinanderfolgenden Tagesänderungen fortgeschrieben. Bei zu wenig Historie bleibt die Anzeige leer. Diese Trend-Schätzung dient der Anzeige. Die Quelle steht pro Spieler in der Tabelle.
 
-Offene eigene Gebote werden aus den verfügbaren Kickbase-Angebotsdaten zugeordnet. Ein lokal erfasstes Gebot ohne Bestätigung im Markt ist entsprechend gekennzeichnet. Die Historie zeigt bis zu 100 eigene abgeschlossene Transfers aus der Kickbase-Aktivitätsliste. Die Datenansicht aktualisiert sich mit dem nächsten Manager-Durchlauf und zeigt den letzten Stand während der Ruhephase.
+Offene eigene Gebote werden aus den verfügbaren Kickbase-Angebotsdaten zugeordnet. Ein lokal erfasstes Gebot ohne Bestätigung im Markt ist entsprechend gekennzeichnet. Die Historie zeigt bis zu 100 eigene abgeschlossene Transfers aus der Kickbase-Aktivitätsliste. Die Datenansicht aktualisiert sich mit dem nächsten Manager-Durchlauf.
 
 ### Gewichtung und Verkaufssignale
 

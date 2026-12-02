@@ -64,9 +64,7 @@ def start_dashboard(database, account, league, mode, interval, llm_enabled, sche
                 self.send_error(401)
             else:
                 result = schedule.request()
-                if result == "quiet":
-                    self.send_error(423)
-                elif result == "busy":
+                if result == "busy":
                     self.send_error(409)
                 else:
                     self.send_response(202)
@@ -79,7 +77,6 @@ def start_dashboard(database, account, league, mode, interval, llm_enabled, sche
                 status = read_status(database, account, league, mode, interval, llm_enabled)
                 status["manual_enabled"] = bool(control_token)
                 status["busy"] = schedule.busy()
-                status["quiet_until"] = schedule.resume_at()
                 body = json.dumps(status).encode()
                 content_type = "application/json"
             elif path in FILES:
