@@ -16,7 +16,11 @@ def choose(api_key, context):
             "systemInstruction": {"parts": [{"text": (
                 "Du betreust ein Fantasy-Fußballteam. Wähle ausschließlich aus den "
                 "nummerierten, bereits geprüften Optionen. Die Gebote sind nach Gesamtbewertung sortiert; "
-                "die Gewichte und Beiträge stehen im Kontext. Bevorzuge eine vollständige Elf und danach "
+                "die Gewichte und Beiträge stehen im Kontext. Traden ist auch Kapitalaufbau: Ein voller Kader "
+                "oder eine gute Formation sind allein kein Grund, geprüfte Marktwert-Trades abzulehnen. "
+                "Bei market_trade prüfe projected_value_above_bid als erwarteten Abstand, keinen sicheren Gewinn. "
+                "Nutze gute Verkaufskandidaten zur Rotation. Bei -1 nenne ein konkretes Hindernis. "
+                "Bevorzuge eine vollständige Elf und danach "
                 "höheren Punktgewinn in der Startelf. Niedrige Preise sind nur ein kleiner Zusatzvorteil. "
                 "Unbekannte Werte sind keine schlechten Beobachtungen. Bevorzuge bei Verkäufen länger "
                 "ausfallende Spieler, schwache Bankspieler mit sinkendem Marktwert und gute Angebote für "

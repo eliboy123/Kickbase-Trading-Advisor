@@ -95,13 +95,16 @@ def bid_options(market, squad, selectable, options, form, playing_time, forecast
         completes = bool(trial and not options)
         coverage = roles[player["pos"]] < (1, 3, 3, 1)[player["pos"] - 1]
         emergency = completes or (not options and coverage)
-        if not emergency and (recent <= 0 or gain < 5 and not (len(squad) < target and coverage)):
+        margin = value + forecast - amount if forecast is not None else None
+        trading = (source == "advisor" and margin is not None
+                   and margin >= max(75_000, amount * .02))
+        if not emergency and not trading and (recent <= 0 or gain < 5 and not (len(squad) < target and coverage)):
             continue
         if not emergency and relative is not None and relative <= -0.02 and gain < 20:
             continue
         # A small overpay needs an actual upgrade and a positive Advisor forecast.
         premium = min(max(forecast or 0, 0), value * 0.05) if gain >= 10 and source == "advisor" else 0
-        if amount > value + premium:
+        if amount > value + premium and not trading:
             continue
         factors = {
             "recent_form": clamp(recent / 200),
@@ -111,22 +114,26 @@ def bid_options(market, squad, selectable, options, form, playing_time, forecast
             "price": clamp(1 - max(0, (amount - value) / value) * 10),
         }
         total = round(sum(BID_WEIGHTS[key] * factor for key, factor in factors.items()), 1)
-        if not emergency and total < 45:
+        if not emergency and not trading and total < 45:
             continue
         metrics = {
             "score": total, "emergency": emergency, "position": player["pos"], "price": amount,
             "market_value": value, "last5_points": recent if games else None, "point_games": games,
             "fallback_average": (player.get("ap") or 0) if not games else None, "playing_time_pct": playing_pct,
             "playing_time_games": playing_games, "forecast_change": forecast, "forecast_source": source,
-            "lineup_gain": round(gain, 1), "components": {key: round(factor * BID_WEIGHTS[key], 1)
+            "lineup_gain": round(gain, 1), "market_trade": trading,
+            "projected_value_above_bid": margin, "components": {key: round(factor * BID_WEIGHTS[key], 1)
                                                          for key, factor in factors.items()},
         }
         reason = "Schließt eine Lücke in der Startelf" if emergency else f"Startelf {gain:+.1f} gewichtete Punkte"
+        if trading and not emergency and gain < 5:
+            reason = f"Marktwert-Trade mit {margin:+,} € prognostiziertem Abstand zum Gebot".replace(",", ".")
         action = Action("bid", pid, f"market/{quote(pid, safe='')}/offers", {"price": amount}, amount,
                         player["exs"] + BID_SETTLEMENT_BUFFER)
         bids.append(Transfer(action, metrics, reason))
-    return sorted(bids, key=lambda option: (option.metrics["emergency"], option.metrics["score"],
-                                            option.metrics["lineup_gain"], -option.action.amount), reverse=True)
+    return sorted(bids, key=lambda option: (option.metrics["emergency"], option.metrics["lineup_gain"] >= 5,
+                                            option.metrics["market_trade"],
+                                            option.metrics["score"], -option.action.amount), reverse=True)
 
 
 def sales_options(market, squad, selectable, options, form, playing_time, forecasts, target, injury_days, sale_offers):
@@ -166,8 +173,11 @@ def sales_options(market, squad, selectable, options, form, playing_time, foreca
             reason, priority = "Längerer Ausfall oder aktuell ohne Team", 3
         elif serious_decline and sportingly_expendable and (weak or injury):
             reason, priority = "Deutlich negativer Marktwerttrend und geringer Kadernutzen", 2
-        elif len(squad_without_listings) > target and weak and status == 0:
-            reason, priority = "Kaderüberschuss und schwache Form oder wenig Einsatzzeit", 1
+        elif weak and status == 0 and (
+            len(squad_without_listings) > target
+            or (len(squad_without_listings) == target and forecast is not None and forecast <= 0)
+        ):
+            reason, priority = "Schwache Reserve verkauft, um Geld und einen Kaderplatz freizumachen", 1
         else:
             continue
 
