@@ -49,8 +49,6 @@ def main():
     market_value = market[player_id].get("mv", info.get("mv"))
     if not isinstance(market_value, (int, float)) or market_value <= 0:
         raise RuntimeError("Market value unavailable; no bid submitted.")
-    if args.amount > round(market_value * 1.20):
-        raise RuntimeError("Bid exceeds maximum allowed 20% overpay; no bid submitted.")
     print(f"League: kickbase 1 | Player: {name} ({player_id})")
     print(f"MV: {market_value:,} EUR | Bid: {args.amount:,} EUR")
     if args.mode == "preview":
