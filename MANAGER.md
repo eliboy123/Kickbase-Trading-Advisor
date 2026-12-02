@@ -1,6 +1,6 @@
 # Kickbase-Manager auf TrueNAS SCALE
 
-Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Liga-ID. Der erste Lauf startet sofort, danach startet alle 45 Minuten ein neuer Durchlauf. Der Container speichert Entscheidungen und laufende Gebote in SQLite unter `/data/manager.sqlite3`.
+Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Liga-ID. Zwischen 07:30 und 22:30 Uhr (Europe/Berlin) startet der erste Lauf sofort, danach alle 10 Minuten. Die Ruhephase endet um 07:30 Uhr. Nachts starten weder automatische noch manuelle Durchläufe. Ein Durchlauf, der vor der Ruhephase begonnen hat, sendet ab 22:30 Uhr keine neuen Spielaktionen. Der Container speichert Entscheidungen und laufende Gebote in SQLite unter `/data/manager.sqlite3`.
 
 ## Installation
 
@@ -39,7 +39,7 @@ Wenn die App schon installiert ist, aktualisiere den Branch mit `sudo git pull -
 
 Hinterlege einen Schlüssel eines Gemini-API-Projekts ohne aktivierte Abrechnung als `KICK_GEMINI_API_KEY` in der lokalen `.env`. Der Manager nutzt Gemini 3.1 Flash-Lite. Free-Tier-Verfügbarkeit und Projektlimits können sich ändern und sind in Google AI Studio einsehbar. Das Manager-Journal begrenzt die Anfragen zusätzlich auf 16 innerhalb von 24 Stunden. Aktiviere keine Abrechnung, wenn ausschließlich kostenlose Nutzung gewünscht ist.
 
-Ungerade Durchläufe entscheiden anhand der Spielregeln. In geraden Durchläufen kann Gemini aus den geprüften Aufstellungen und Geboten wählen und die vorgeschlagene Verkaufsaktion bestätigen oder auslassen. Preis- und Kadergrenzen gelten weiterhin. Die Anfrage enthält nur die für diese Auswahl nötigen Spielwerte und nummerierten Optionen. Bei fehlendem Schlüssel, Limit, Zeitüberschreitung oder ungültiger Antwort laufen die Spielregeln weiter. Der Takt zählt im SQLite-Journal über Neustarts hinweg für dieselbe Liga und denselben Account.
+Beim ersten und dann jedem zweiten automatischen Durchlauf entscheiden die Spielregeln. Dazwischen kann Gemini aus den geprüften Aufstellungen und Geboten wählen und die vorgeschlagene Verkaufsaktion bestätigen oder auslassen. Preis- und Kadergrenzen gelten weiterhin. Die Anfrage enthält nur die für diese Auswahl nötigen Spielwerte und nummerierten Optionen. Bei fehlendem Schlüssel, Limit, Zeitüberschreitung oder ungültiger Antwort laufen die Spielregeln weiter. Der Takt zählt im SQLite-Journal über Neustarts hinweg für dieselbe Liga und denselben Account.
 
 [Gemini API-Preise und Free Tier](https://ai.google.dev/gemini-api/docs/pricing) · [API-Schlüssel verwalten](https://aistudio.google.com/apikey)
 
@@ -47,4 +47,4 @@ Ungerade Durchläufe entscheiden anhand der Spielregeln. In geraden Durchläufen
 
 Setze `KICK_UI_CONTROL_TOKEN` in der lokalen `.env` auf einen eigenen zufälligen Zugriffscode. Einen solchen Code erzeugt `openssl rand -hex 16`. Nach erneuter Bereitstellung erscheint **Durchlauf starten**. Gib den Zugriffscode im Dialog ein und bestätige den Start. Verwende die private Dashboard-Verbindung.
 
-Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.
+Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Während der Ruhephase ist der Startknopf deaktiviert. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.

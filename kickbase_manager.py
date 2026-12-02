@@ -1,9 +1,9 @@
-"""Run a Kickbase league account on a fixed 45-minute schedule."""
+"""Run a Kickbase league account on a daytime schedule."""
 
 import argparse
 import csv
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time as local_time, timedelta
 import fcntl
 import hashlib
 import json
@@ -26,8 +26,11 @@ from kickbase_api.user import get_budget, get_players_in_squad, login
 from manager_dashboard import start_dashboard
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
-INTERVAL = 45 * 60
+INTERVAL = 10 * 60
+BID_SETTLEMENT_BUFFER = 45 * 60
 BERLIN = ZoneInfo("Europe/Berlin")
+QUIET_START = local_time(22, 30)
+QUIET_END = local_time(7, 30)
 FORMATIONS = ((3, 4, 3), (3, 5, 2), (4, 3, 3), (4, 4, 2), (4, 5, 1),
               (5, 2, 3), (5, 3, 2), (5, 4, 1))
 LOG = logging.getLogger("kickbase_manager")
@@ -107,7 +110,7 @@ def plan_trades(market, squad, lineup, forecast, available, max_bid, target_size
         if bid <= min(cap, available, max_bid):
             score = (needed, average * 1_000_000 / bid, forecast_change)
             action = Action("bid", player_id, f"market/{quote(player_id, safe='')}/offers",
-                            {"price": bid}, bid, expiry + INTERVAL)
+                            {"price": bid}, bid, expiry + BID_SETTLEMENT_BUFFER)
             bids.append((score, action))
 
     sales = []
@@ -152,6 +155,16 @@ def plan_trades(market, squad, lineup, forecast, available, max_bid, target_size
     return [action for _, action in sorted(bids, key=lambda pair: pair[0], reverse=True)], sales
 
 
+def quiet_until(now):
+    if now.time() >= QUIET_START:
+        resume_date = now.date() + timedelta(days=1)
+    elif now.time() < QUIET_END:
+        resume_date = now.date()
+    else:
+        return None
+    return datetime.combine(resume_date, QUIET_END, BERLIN)
+
+
 class RunSchedule:
     def __init__(self, interval):
         self.interval = interval
@@ -162,24 +175,45 @@ class RunSchedule:
 
     def request(self):
         with self.condition:
+            if quiet_until(datetime.now(BERLIN)):
+                return "quiet"
             if self.pending or self.running:
-                return False
+                return "busy"
             self.pending = True
             self.condition.notify()
-            return True
+            return "accepted"
+
+    def resume_at(self):
+        resume = quiet_until(datetime.now(BERLIN))
+        return int(resume.timestamp()) if resume else None
 
     def busy(self):
         with self.condition:
             return self.pending or self.running
 
-    def wait(self):
+    def wait(self, once=False):
         with self.condition:
-            self.condition.wait_for(lambda: self.pending, timeout=max(0, self.deadline - time.monotonic()))
-            manual = self.pending and time.monotonic() < self.deadline
-            if manual:
-                self.pending = False
-            self.running = True
-            return manual
+            while True:
+                now = datetime.now(BERLIN)
+                resume = quiet_until(now)
+                if resume:
+                    self.pending = False
+                    if once:
+                        return None
+                    seconds = resume.timestamp() - now.timestamp()
+                    self.deadline = time.monotonic() + seconds
+                    self.condition.wait(timeout=min(60, seconds))
+                    continue
+
+                remaining = self.deadline - time.monotonic()
+                if remaining > 0 and not self.pending:
+                    self.condition.wait(timeout=remaining)
+                    continue
+                manual = self.pending and remaining > 0
+                if manual:
+                    self.pending = False
+                self.running = True
+                return manual
 
     def finish(self, manual):
         with self.condition:
@@ -292,6 +326,9 @@ class Manager:
         """, (self.account_key, self.league, now)).fetchall()
 
     def execute(self, action, now):
+        if quiet_until(datetime.now(BERLIN)):
+            LOG.info("Ruhephase begonnen: %s wird übersprungen.", action.kind)
+            return
         state = "attempted" if self.live else "simulated"
         cursor = self.db.execute("""
             INSERT INTO actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -372,6 +409,9 @@ class Manager:
             for kind, key in keys
         )
         sale = sales[0] if sales and not sale_in_progress else None
+        if quiet_until(datetime.now(BERLIN)):
+            LOG.info("Ruhephase begonnen. Die Entscheidung wird übersprungen.")
+            return
         formation_index, bid_index, sell = self.reason(
             number, now, use_gemini, options, bids, sale, market, squad, available, forecast
         )
@@ -437,9 +477,13 @@ def main():
             if not args.once:
                 start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,
                                 bool(manager.llm_key), schedule, os.getenv("KICK_UI_CONTROL_TOKEN", "").strip())
-            LOG.info("Modus=%s, Liga=%s, Intervall=45 Minuten", live, league)
+            LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten, Ruhephase=%s–%s Europe/Berlin",
+                     live, league, INTERVAL // 60, QUIET_START.strftime("%H:%M"), QUIET_END.strftime("%H:%M"))
             while True:
-                manual = schedule.wait()
+                manual = schedule.wait(once=args.once)
+                if manual is None:
+                    LOG.info("Ruhephase aktiv. Durchlauf übersprungen.")
+                    return 0
                 try:
                     manager.cycle(manual=manual)
                 except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError, RuntimeError) as error:

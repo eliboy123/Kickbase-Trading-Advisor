@@ -35,13 +35,16 @@ function render(data) {
     ? "Der Manager kann jetzt echte Aktionen in dieser Liga ausführen."
     : "Der Manager protokolliert die geplanten Aktionen im Testmodus.");
   el("manual-run").hidden = !data.manual_enabled;
-  el("manual-run").disabled = data.busy || requestInProgress;
+  el("manual-run").disabled = data.busy || Boolean(data.quiet_until) || requestInProgress;
   set("budget", snapshot ? euros.format(snapshot.available) : "–");
   set("market", snapshot?.market_count ?? "–");
   set("squad", snapshot?.squad_count ?? "–");
   set("last", last ? formatTime(last.started) : "–");
   set("source", last ? sourceNames[last.source] : "");
-  set("cadence", data.llm_enabled ? "Alle 45 Minuten · abwechselnd Spielregeln und Gemini" : "Alle 45 Minuten · Gemini-Schlüssel fehlt");
+  const cadence = data.quiet_until
+    ? `Ruhephase bis ${formatTime(data.quiet_until)} Uhr`
+    : `Alle ${data.interval / 60} Minuten`;
+  set("cadence", `${cadence} · ${data.llm_enabled ? "abwechselnd Spielregeln und Gemini" : "Gemini-Schlüssel fehlt"}`);
 
   const lineup = snapshot?.lineup;
   set("shape", lineup?.type ?? "");
@@ -123,6 +126,7 @@ el("manual-form").addEventListener("submit", async (event) => {
       401: "Der Zugriffscode stimmt nicht.",
       403: "Der manuelle Start ist für diese Seite gesperrt.",
       409: "Ein Durchlauf läuft bereits oder wurde angefordert.",
+      423: "Ruhephase aktiv. Ab 07:30 Uhr kann wieder gestartet werden.",
     };
     if (response.status === 202) manualAfter = after;
     set("manual-status", messages[response.status] ?? "Manueller Start fehlgeschlagen.");

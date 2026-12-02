@@ -62,12 +62,16 @@ def start_dashboard(database, account, league, mode, interval, llm_enabled, sche
                 self.send_error(403)
             elif not compare_digest(self.headers.get("X-Kickbase-Control", "").encode(), control_token.encode()):
                 self.send_error(401)
-            elif not schedule.request():
-                self.send_error(409)
             else:
-                self.send_response(202)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                result = schedule.request()
+                if result == "quiet":
+                    self.send_error(423)
+                elif result == "busy":
+                    self.send_error(409)
+                else:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
 
         def do_GET(self):
             path = urlsplit(self.path).path
@@ -75,6 +79,7 @@ def start_dashboard(database, account, league, mode, interval, llm_enabled, sche
                 status = read_status(database, account, league, mode, interval, llm_enabled)
                 status["manual_enabled"] = bool(control_token)
                 status["busy"] = schedule.busy()
+                status["quiet_until"] = schedule.resume_at()
                 body = json.dumps(status).encode()
                 content_type = "application/json"
             elif path in FILES:
