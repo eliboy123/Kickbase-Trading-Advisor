@@ -1,7 +1,8 @@
 """Read-only Kickbase data displayed by the manager dashboard."""
 
-from datetime import date
+from datetime import date, datetime
 import json
+import re
 from statistics import median
 import time
 from urllib.parse import quote
@@ -13,6 +14,52 @@ from kickbase_api.player import get_player_market_value
 
 READ_ERRORS = (requests.RequestException, KeyError, TypeError, ValueError, OverflowError)
 OFFER_FIELDS = ("ofs", "offers")
+OPENLIGA = "https://api.openligadb.de"
+
+
+def club_name(value):
+    normalized = str(value or "").casefold().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+    words = re.findall(r"[a-z]+", normalized)
+    prefixes = {"fc", "bsc", "tsg", "sc", "sv", "vfb", "vfl", "rb", "fsv", "bor", "borussia"}
+    name = " ".join(word for word in words if word not in prefixes)
+    return {"m gladbach": "moenchengladbach", "mainz nullfuenf": "mainz",
+            "werder": "werder bremen", "schalke": "schalke"}.get(name, name)
+
+
+def upcoming_matchups(table, matches, now):
+    if not isinstance(table, list) or not isinstance(matches, list):
+        return {}
+    standings = {team["teamInfoId"]: (index, team) for index, team in enumerate(table)
+                 if isinstance(team, dict) and type(team.get("teamInfoId")) is int}
+    if len(standings) < 2:
+        return {}
+    fixtures = {}
+    for match in matches:
+        try:
+            kickoff = datetime.fromisoformat(match["matchDateTimeUTC"]).timestamp()
+            home, away = match["team1"]["teamId"], match["team2"]["teamId"]
+            if match.get("matchIsFinished") or kickoff <= now:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        for club, opponent, location in ((home, away, "home"), (away, home, "away")):
+            if club not in standings or opponent not in standings:
+                continue
+            rank, other = standings[opponent]
+            edge = .1 if location == "home" else -.1
+            ease = round(min(1, max(0, rank / (len(standings) - 1) + edge)), 3)
+            fixtures.setdefault(club, []).append((kickoff, {
+                "team": other.get("teamName") or other.get("shortName") or str(opponent),
+                "location": location, "rank": rank + 1, "ease": ease,
+            }))
+    by_name = {}
+    for club, games in fixtures.items():
+        _, team = standings[club]
+        upcoming = [game for _, game in sorted(games, key=lambda match: match[0])[:2]]
+        for alias in (team.get("teamName"), team.get("shortName")):
+            if alias:
+                by_name[club_name(alias)] = upcoming
+    return by_name
 
 
 def player_name(item):
@@ -169,6 +216,49 @@ class Overview:
         self.db.commit()
         return forecasts
 
+    def matchups(self, token, market, today, now):
+        if self.competition != 1 or not market:
+            return {}
+        season = today.year if today.month >= 7 else today.year - 1
+        deadline = time.monotonic() + 10
+
+        def public(resource):
+            response = requests.get(f"{OPENLIGA}/{resource}/bl1/{season}", timeout=3, allow_redirects=False)
+            response.raise_for_status()
+            return response.json()
+
+        table, _ = self.cached(f"standings:{season}", 21600, lambda: public("getbltable"), now, deadline, stale=True)
+        matches, _ = self.cached(f"fixtures:{season}", 21600, lambda: public("getmatchdata"), now, deadline, stale=True)
+        fixtures = upcoming_matchups(table, matches, now)
+        if not fixtures:
+            self.db.commit()
+            return {}
+        clubs, _ = self.cached(
+            "kickbase-clubs:1", 86400,
+            lambda: get_json_with_token(f"{BASE_URL}/competitions/1/table", token,
+                                        retry_rate_limits=False, timeout=3)["it"],
+            now, deadline, stale=True,
+        )
+        names = {str(team.get("tid")): team.get("tn") for team in clubs or [] if isinstance(team, dict)}
+        result = {}
+        for player in market:
+            pid = str(player["i"])
+            name = player.get("tn") or names.get(str(player.get("tid", player.get("teamId"))))
+            if not name:
+                detail, _ = self.cached(
+                    f"club:1:{pid}", 21600,
+                    lambda: get_json_with_token(f"{BASE_URL}/competitions/1/players/{quote(pid, safe='')}",
+                                                token, retry_rate_limits=False, timeout=3),
+                    now, deadline, stale=True,
+                )
+                if isinstance(detail, dict):
+                    name = detail.get("tn") or names.get(str(detail.get("tid", detail.get("teamId"))))
+            upcoming = fixtures.get(club_name(name))
+            if upcoming:
+                result[pid] = upcoming
+        self.db.commit()
+        return result
+
     def collect(self, token, current, squad, market, form, forecasts, active, now, *, fetch=True, sale_offers=None):
         # Competing reads are bounded separately from the transfer decisions.
         deadline = time.monotonic() + (10 if fetch else 0)
@@ -211,7 +301,7 @@ class Overview:
                 if sale_offers is not None and offers is not None:
                     sale_offers[pid] = offers
                 offers = []
-            if offers is None and item.get("ofc") != 0:
+            if offers is None and item.get("ofc"):
                 bids_partial = True
             for offer in offers or []:
                 bidder = offer.get("u") or offer.get("uoid")

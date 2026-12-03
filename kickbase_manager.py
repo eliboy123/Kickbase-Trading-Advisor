@@ -28,7 +28,10 @@ from manager_dashboard import start_dashboard
 from manager_forecast import forecast_attempt_key
 from manager_github_forecast import load_state
 from manager_overview import Overview, actual_selection, player_name
-from manager_strategy import Action, BID_WEIGHTS, bid_options, lineup_options, market_candidates, sales_options
+from manager_strategy import (
+    Action, POINTS_WEIGHTS, TRADE_WEIGHTS, bid_options, friday_window, lineup_options,
+    lineup_slots, market_candidates, sales_options,
+)
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
 INTERVAL = 10 * 60
@@ -138,16 +141,13 @@ class RunSchedule:
 
 
 class Manager:
-    def __init__(self, account, password, league, db, live, reserve, max_bid, target_size, forecast, llm_key=None, competition_id=1):
+    def __init__(self, account, password, league, db, live, forecast, llm_key=None, competition_id=1):
         self.account = account
         self.account_key = hashlib.sha256(account.casefold().encode()).hexdigest()
         self.password = password
         self.league = league
         self.db = db
         self.live = live
-        self.reserve = reserve
-        self.max_bid = max_bid
-        self.target_size = target_size
         self.forecast = forecast
         self.llm_key = llm_key
         self.competition_id = competition_id
@@ -180,12 +180,6 @@ class Manager:
         if "average_points" not in columns:
             self.db.execute("ALTER TABLE playing_time ADD COLUMN average_points REAL")
             self.db.execute("ALTER TABLE playing_time ADD COLUMN point_games INTEGER")
-        self.db.execute("""
-            CREATE TABLE IF NOT EXISTS injured_players (
-                account TEXT NOT NULL, league TEXT NOT NULL, player TEXT NOT NULL, since TEXT NOT NULL,
-                PRIMARY KEY (account, league, player)
-            )
-        """)
         self.db.commit()
         self.overview = Overview(db, f"{self.account_key}:{league}", competition_id, self.base)
 
@@ -239,23 +233,6 @@ class Manager:
         points = {pid: (row[3], row[4]) for pid, row in fresh.items() if row[3] is not None}
         return playing_time, points
 
-    def injury_days(self, squad, today):
-        rows = self.db.execute("""
-            SELECT player, since FROM injured_players WHERE account = ? AND league = ?
-        """, (self.account_key, self.league)).fetchall()
-        current = {str(player["i"]) for player in squad
-                   if type(player.get("st")) is int and player["st"] >= 0 and player["st"] & (1 | 4)}
-        for pid, _ in rows:
-            if pid not in current:
-                self.db.execute("DELETE FROM injured_players WHERE account = ? AND league = ? AND player = ?",
-                                (self.account_key, self.league, pid))
-        since = {pid: date.fromisoformat(day) for pid, day in rows}
-        self.db.executemany("INSERT INTO injured_players VALUES (?, ?, ?, ?)", (
-            (self.account_key, self.league, pid, today.isoformat()) for pid in current - since.keys()
-        ))
-        self.db.commit()
-        return {pid: max(0, (today - since.get(pid, today)).days) for pid in current}
-
     def record_cycle(self, number, **fields):
         # Column names come exclusively from internal call sites.
         assignments = ", ".join(f"{key} = ?" for key in fields)
@@ -267,7 +244,7 @@ class Manager:
 
     def reason(self, number, now, use_gemini, options, bids, sales, squad, available, playing_time):
         if not use_gemini:
-            return 0, (0 if bids else -1), (0 if sales else -1)
+            return 0
         source = "fallback"
         explanation = "Gemini-Schlüssel fehlt."
         requests_today = self.db.execute(
@@ -280,7 +257,7 @@ class Manager:
             context = {
                 "available_budget": available,
                 "squad_size": len(squad),
-                "target_size": self.target_size,
+                "friday_checkpoint": "Freitag 15:30 Europe/Berlin",
                 "positions_available": {
                     pos: sum(player.get("pos") == pos and player.get("st") == 0 for player in squad)
                     for pos in range(1, 5)
@@ -290,21 +267,22 @@ class Manager:
                      "playing_time_pct": [playing_time.get(pid, (None, 0))[0] for pid in lineup["players"]]}
                     for i, (lineup, score) in enumerate(options)
                 ],
-                "bid_weights": BID_WEIGHTS,
+                "points_weights": POINTS_WEIGHTS,
+                "trade_weights": TRADE_WEIGHTS,
                 "bids": [{"index": i, **bid.metrics, "reason": bid.reason} for i, bid in enumerate(bids)],
                 "sales": [{"index": i, "action": sale.action.kind, "amount": sale.action.amount,
                            **sale.metrics, "reason": sale.reason} for i, sale in enumerate(sales)],
             }
             try:
-                formation, bid, sale, explanation = choose(self.llm_key, context)
+                formation, explanation = choose(self.llm_key, context)
                 self.record_cycle(number, source="gemini", reason=explanation)
-                return formation, bid, sale
+                return formation
             except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as error:
                 # The provider URL, key, and raw response are never passed to logs or the UI.
                 explanation = str(error) if str(error).startswith("Gemini HTTP ") else "Gemini nicht verfügbar oder Antwort ungültig."
         self.record_cycle(number, source=source, reason=explanation)
         LOG.info("Regelbasierter Ersatzlauf: %s", explanation)
-        return 0, (0 if bids else -1), (0 if sales else -1)
+        return 0
 
     def connect(self):
         token = login(self.account, self.password)
@@ -391,76 +369,107 @@ class Manager:
         selectable = [player for player in squad if str(player["i"]) not in listed]
         active = self.pending(now)
         keys = {(kind, key) for kind, key, _ in active}
-        locked_funds = sum(amount for kind, _, amount in active if kind == "bid")
-        available = max(0, budget - self.reserve - locked_funds)
-        today = datetime.now(BERLIN).date()
+        local_now = datetime.fromtimestamp(now, BERLIN)
+        checkpoint, protected = friday_window(local_now)
         advisor = load_forecast(self.forecast)
+        forecasts = self.overview.forecasts(self.token, [*squad, *market], advisor, local_now.date(), now)
         sale_offers = {}
-        forecasts = self.overview.forecasts(self.token, [*squad, *market], advisor, today, now)
         overview = self.overview.collect(self.token, current, squad, market, {}, forecasts, active, now,
                                          sale_offers=sale_offers)
-        own_bids = {bid["id"] for bid in overview["bids"] if bid["source"] == "kickbase"}
-        # Never make a second bid while one is already outstanding. Unknown contested listings remain ineligible.
-        candidates = [
-            player for player in market_candidates(market, owned, available, self.max_bid)
-            if overview["bids_identified"] and not overview["bids_partial"]
-            or not (player.get("ofs") or player.get("offers") or player.get("ofc"))
-        ] if not locked_funds and not own_bids else []
-        candidates.sort(key=lambda player: player.get("ap") or 0, reverse=True)
+
+        open_bids = {pid: amount for kind, pid, amount in active if kind == "bid" and pid not in owned}
+        for entry in overview["bids"]:
+            if entry["amount"] is not None:
+                open_bids[entry["id"]] = max(entry["amount"], open_bids.get(entry["id"], 0))
+        unknown_commitments = (not overview["bids_identified"] or overview["bids_partial"]
+                               or any(bid["amount"] is None for bid in overview["bids"]))
+        locked_funds = sum(open_bids.values())
+        available = max(0, budget - locked_funds - 1) if not unknown_commitments else 0
+        candidates = list(market_candidates(market, owned, open_bids, available))
+        matchups = self.overview.matchups(self.token, candidates, local_now.date(), now)
         playing_time, points = self.squad_form(squad, candidates)
-        options = lineup_options(selectable, playing_time, points)
-        bids = bid_options(candidates, squad, selectable, options, points, playing_time, forecasts,
-                           available, self.max_bid, self.target_size)[:8] if budget >= 0 else []
-        sale_in_progress = any(
-            key in owned and (kind == "accept" or (kind == "list" and key not in listed))
-            for kind, key in keys
-        )
-        injury_days = self.injury_days(squad, today)
-        sales = sales_options(market, squad, selectable, options, points, playing_time, forecasts,
-                              self.target_size, injury_days, sale_offers) if not sale_in_progress else []
-        sales = [sale for sale in sales if (sale.action.kind, sale.action.key) not in keys][:5]
-        # A negative balance leaves transfers available for recovery, but prevents lineup writes.
-        formation_options = options if budget >= 0 else []
-        formation_index, bid_index, sale_index = self.reason(
-            number, now, use_gemini, formation_options, bids, sales, squad, available, playing_time
+        debt = max(0, 1 + locked_funds - budget) if protected else 0
+        sales = sales_options(market, squad, selectable, playing_time, points, forecasts, sale_offers, protected, debt)
+        sales = [sale for sale in sales if (sale.action.kind, sale.action.key) not in keys]
+        sale = sales[0] if sales else None
+
+        # Open bids can improve future coverage, but cannot secure the actual lineup.
+        remaining_squad = [p for p in selectable if not sale or str(p["i"]) != sale.action.key]
+        seconds_to_checkpoint = checkpoint.timestamp() - now if protected and local_now < checkpoint else None
+        projected = [*remaining_squad, *(p for p in market if str(p["i"]) in open_bids
+                     and (seconds_to_checkpoint is None
+                          or type(p.get("exs")) is int and p["exs"] <= seconds_to_checkpoint))]
+        ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, seconds_to_checkpoint)
+        market_scores = {bid.action.key: bid.metrics for bid in ranking}
+        bids = []
+        remaining_budget = available
+        while ranking:
+            best = ranking[0]
+            bids.append(best)
+            remaining_budget -= best.action.amount
+            projected.append(next(player for player in candidates if str(player["i"]) == best.action.key))
+            candidates = [p for p in candidates if str(p["i"]) != best.action.key
+                          and max(p["mv"], p.get("prc", p.get("price"))) <= remaining_budget]
+            ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, seconds_to_checkpoint)
+
+        # The rule-based trade plan is applied on every cycle, including during Gemini outages.
+        formation_options = lineup_options(remaining_squad, playing_time, points) if budget >= 0 else []
+        if not formation_options and protected and budget >= 0:
+            formation_options = lineup_options(selectable, playing_time, points)
+        formation_index = self.reason(
+            number, now, use_gemini, formation_options, bids[:8], [sale] if sale else [], squad, available, playing_time
         )
         lineup = formation_options[formation_index][0] if formation_options else None
-        bid = bids[bid_index] if bid_index >= 0 else None
-        sale = sales[sale_index] if sale_index >= 0 else None
-        if sale and lineup and sale.action.key in lineup["players"]:
-            sale = None
         names = {str(player["i"]): player_name(player) for player in [*market, *squad]}
         snapshot = {
             "market_count": len(market), "squad_count": len(squad),
             "available": available, "budget": budget, "locked_funds": locked_funds,
             "lineup": lineup,
+            "market_scores": market_scores,
+            "friday": {"checkpoint": int(checkpoint.timestamp()), "protected": protected,
+                       "lineup_slots": lineup_slots(selectable), "budget_after_bids": budget - locked_funds,
+                       "bids_unconfirmed": unknown_commitments},
             "transfer_plan": [
                 {"kind": plan.action.kind, "player": names[plan.action.key], "reason": plan.reason, **plan.metrics}
-                for plan in (bid, sale) if plan
+                for plan in [*([sale] if sale else []), *bids]
             ],
             "playing_time": {pid: {"percentage": percentage, "games": games}
                              for pid, (percentage, games) in playing_time.items()},
-            "players": {str(player["i"]): player.get("n") or player.get("ln") or str(player["i"])
-                        for player in [*market, *squad]},
+            "players": names,
         }
         try:
-            if lineup and budget >= 0:
+            if lineup:
                 selected = actual_selection(current, squad)
                 unchanged = selected == lineup["players"] and current.get("type", lineup["type"]) == lineup["type"]
                 if not unchanged:
                     key = json.dumps(lineup, sort_keys=True)
                     if ("lineup", key) not in keys:
-                        self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=INTERVAL), now)
+                        self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=INTERVAL), int(time.time()))
 
-            for plan in (bid, sale):
-                if plan:
-                    LOG.info("Transferauswahl %s %s: %s", plan.action.kind, plan.action.key, plan.reason)
-                    self.execute(plan.action, now)
+            if sale:
+                _, protect_now = friday_window(datetime.now(BERLIN))
+                if not protect_now or lineup_slots(remaining_squad) == lineup_slots(selectable):
+                    LOG.info("Transferauswahl %s %s: %s", sale.action.kind, sale.action.key, sale.reason)
+                    self.execute(sale.action, int(time.time()))
+
+            for bid in bids:
+                write_time = int(time.time())
+                if write_time >= now + bid.metrics["expires_in"]:
+                    continue
+                LOG.info("Transferauswahl Gebot %s: %s", bid.action.key, bid.reason)
+                self.execute(bid.action, write_time)
+            if not bids and not sale:
+                LOG.info("Keine Transfers: %s",
+                         "offene Gebote nicht vollständig bestätigt" if unknown_commitments
+                         else "kein passender Kauf oder Verkauf verfügbar")
+            if protected and (lineup is None or budget - locked_funds <= 0):
+                LOG.warning("Freitagsziel offen: %d/11 verfügbare Plätze, Kontostand nach Geboten %d",
+                            lineup_slots(selectable), budget - locked_funds)
         finally:
-            dashboard_time = datetime.now(BERLIN)
+            dashboard_time = int(time.time())
             snapshot["overview"] = self.overview.collect(
-                self.token, current, squad, market, points, forecasts, self.pending(int(time.time())),
-                int(dashboard_time.timestamp()), fetch=False,
+                self.token, current, squad, market, points, forecasts, self.pending(dashboard_time),
+                dashboard_time, fetch=False,
             )
             self.record_cycle(number, snapshot=json.dumps(snapshot))
         LOG.info("Zyklus abgeschlossen: Markt=%d, Kader=%d, freies Budget=%d",
@@ -482,12 +491,9 @@ def main():
             os.environ[name].strip() if name != "KICK_PASS" else os.environ[name]
             for name in ("KICK_USER", "KICK_PASS", "KICK_LEAGUE_ID")
         )
-        reserve = int(os.getenv("KICK_RESERVE", "1000000"))
-        max_bid = int(os.getenv("KICK_MAX_BID", "5000000"))
-        target = int(os.getenv("KICK_TARGET_SQUAD", "15"))
         competition_id = int(os.getenv("KICK_COMPETITION_ID", "1"))
-        if not all((account, password, league)) or min(reserve, max_bid) < 0 or target < 11 or competition_id < 1:
-            raise ValueError("Account, Liga oder Handelsgrenzen sind ungültig")
+        if not all((account, password, league)) or competition_id < 1:
+            raise ValueError("Account, Liga oder Wettbewerb sind ungültig")
     except (KeyError, ValueError) as error:
         parser.error(str(error))
 
@@ -497,8 +503,8 @@ def main():
         except BlockingIOError:
             parser.error("Ein Manager verwendet dieses Datenverzeichnis bereits")
         with sqlite3.connect(data / "manager.sqlite3") as db:
-            manager = Manager(account, password, league, db, live == "live", reserve,
-                              max_bid, target, data / "forecast.csv", os.getenv("KICK_GEMINI_API_KEY"), competition_id)
+            manager = Manager(account, password, league, db, live == "live", data / "forecast.csv",
+                              os.getenv("KICK_GEMINI_API_KEY"), competition_id)
             schedule = RunSchedule(INTERVAL)
             if not args.once:
                 start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,

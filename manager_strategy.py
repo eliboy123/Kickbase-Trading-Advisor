@@ -1,14 +1,14 @@
-"""Rank market candidates and only submit transfers that preserve squad coverage."""
+"""Rank points and market-value transfers for the Kickbase manager."""
 
-from collections import Counter
 from dataclasses import dataclass
+from datetime import timedelta
 from statistics import median
 from urllib.parse import quote
 
 FORMATIONS = ((3, 4, 3), (3, 5, 2), (4, 3, 3), (4, 4, 2), (4, 5, 1),
               (5, 2, 3), (5, 3, 2), (5, 4, 1))
-BID_WEIGHTS = {"recent_form": 40, "playing_time": 30, "market_forecast": 15,
-               "squad_upgrade": 10, "price": 5}
+POINTS_WEIGHTS = {"recent_form": 45, "matchups": 25, "playing_time": 20, "squad_upgrade": 10}
+TRADE_WEIGHTS = {"relative_profit": 65, "absolute_profit": 35}
 BID_SETTLEMENT_BUFFER = 45 * 60
 
 
@@ -64,144 +64,136 @@ def lineup_options(squad, playing_time=None, form=None):
     ]
 
 
-def market_candidates(market, owned, available, max_bid):
+def friday_window(now):
+    """Return the Friday checkpoint and whether it is within the protection window."""
+    friday = now.date() + timedelta(days=(4 - now.weekday()) % 7)
+    if now.weekday() == 5:
+        friday = now.date() - timedelta(days=1)
+    checkpoint = now.replace(year=friday.year, month=friday.month, day=friday.day,
+                             hour=15, minute=30, second=0, microsecond=0)
+    protected = checkpoint - timedelta(days=1) <= now < checkpoint + timedelta(days=1)
+    if now >= checkpoint + timedelta(days=1):
+        checkpoint += timedelta(days=7)
+    return checkpoint, protected
+
+
+def lineup_slots(squad):
+    counts = [sum(player.get("st") == 0 and player.get("pos") == position for player in squad)
+              for position in range(1, 5)]
+    return max(sum(min(have, need) for have, need in zip(counts, (1, *formation)))
+               for formation in FORMATIONS)
+
+
+def market_candidates(market, owned, pending_ids, available):
     for player in market:
-        if str(player["i"]) in owned or player.get("st") != 0 or player.get("pos") not in range(1, 5):
+        pid = str(player["i"])
+        if pid in owned or pid in pending_ids or player.get("st") != 0 or player.get("pos") not in range(1, 5):
             continue
         value, price, expiry = player.get("mv"), player.get("prc", player.get("price")), player.get("exs")
         if all(type(field) is int and field > 0 for field in (value, price, expiry)):
-            if expiry >= 90 and max(value, price) <= min(available, max_bid):
+            if max(value, price) <= available:
                 yield player
 
 
-def bid_options(market, squad, selectable, options, form, playing_time, forecasts, available, max_bid, target):
-    owned = {str(player["i"]) for player in squad}
-    roles = Counter(player.get("pos") for player in selectable if player.get("st") == 0)
-    starter_score = options[0][1] if options else None
-    if len(squad) >= target + 2 or (len(squad) >= target + 1 and options):
-        return []
-
+def bid_options(market, selectable, form, playing_time, forecasts, matchups, seconds_to_checkpoint=None):
+    options = lineup_options(selectable, playing_time, form)
+    slots = lineup_slots(selectable)
     bids = []
-    for player in market_candidates(market, owned, available, max_bid):
+    for player in market:
         pid = str(player["i"])
-        value, price = player["mv"], player.get("prc", player.get("price"))
-        amount = max(value, price)
+        value = player["mv"]
+        amount = max(value, player.get("prc", player.get("price")))
         forecast, source = forecasts.get(pid, (None, None))
-        relative = forecast / value if forecast is not None else None
-        recent, games = form.get(pid, (player.get("ap") or 0, 0))
-        playing_pct, playing_games = playing_time.get(pid, (None, 0))
-        trial = lineup_options([*selectable, player], playing_time, form)
-        gain = trial[0][1] - starter_score if trial and starter_score is not None else 0
-        completes = bool(trial and not options)
-        coverage = roles[player["pos"]] < (1, 3, 3, 1)[player["pos"] - 1]
-        emergency = completes or (not options and coverage)
         margin = value + forecast - amount if forecast is not None else None
-        trading = (source == "advisor" and margin is not None
-                   and margin >= max(75_000, amount * .02))
-        if not emergency and not trading and (recent <= 0 or gain < 5 and not (len(squad) < target and coverage)):
-            continue
-        if not emergency and relative is not None and relative <= -0.02 and gain < 20:
-            continue
-        # A small overpay needs an actual upgrade and a positive Advisor forecast.
-        premium = min(max(forecast or 0, 0), value * 0.05) if gain >= 10 and source == "advisor" else 0
-        if amount > value + premium and not trading:
-            continue
-        factors = {
+        recent, games = form.get(pid, (player.get("ap") or 0, 0))
+        minutes, minute_games = playing_time.get(pid, (None, 0))
+        fixtures = matchups.get(pid, [])
+        difficulty = (sum(match["ease"] for match in fixtures) + .5 * (2 - len(fixtures))) / 2
+        extended = [*selectable, player]
+        trial = lineup_options(extended, playing_time, form)
+        gain = trial[0][1] - options[0][1] if trial and options else 0
+        adds_slot = slots < 11 and lineup_slots(extended) > slots
+        position_scores = [form.get(str(p["i"]), (p.get("ap") or 0, 0))[0]
+                           for p in selectable if p.get("st") == 0 and p.get("pos") == player["pos"]]
+        depth = bool(games and recent >= max(100, median(position_scores) + 10 if position_scores else 0))
+        components = {
             "recent_form": clamp(recent / 200),
-            "playing_time": playing_pct / 100 if playing_pct is not None else .5,
-            "market_forecast": .5 if relative is None else clamp(.5 + relative * 10),
-            "squad_upgrade": 1 if emergency else clamp(gain / 40),
-            "price": clamp(1 - max(0, (amount - value) / value) * 10),
+            "matchups": difficulty,
+            "playing_time": minutes / 100 if minutes is not None else .5,
+            "squad_upgrade": 1 if adds_slot else clamp(gain / 40),
         }
-        total = round(sum(BID_WEIGHTS[key] * factor for key, factor in factors.items()), 1)
-        if not emergency and not trading and total < 45:
+        points = round(sum(POINTS_WEIGHTS[key] * factor for key, factor in components.items()), 1)
+        trade = (round(65 * clamp(margin / amount / .10) + 35 * clamp(margin / 500_000), 1)
+                 if source == "advisor" and margin >= max(50_000, amount * .02) and forecast > 0 else None)
+        points_score = points if adds_slot or gain >= 5 or (depth and points >= 60) else None
+        if points_score is None and trade is None:
             continue
+        kind = "points" if adds_slot or (points_score is not None and points_score >= (trade or 0)) else "trade"
+        score = points_score if kind == "points" else trade
+        reason = ("Füllt einen fehlenden Platz in der Startelf" if adds_slot else
+                  f"Sportliche Verstärkung mit {points:.1f}/100 Punkten" if kind == "points" else
+                  f"Marktwert-Trade mit {margin:+,} € prognostiziertem Abstand zum Gebot".replace(",", "."))
         metrics = {
-            "score": total, "emergency": emergency, "position": player["pos"], "price": amount,
-            "market_value": value, "last5_points": recent if games else None, "point_games": games,
-            "fallback_average": (player.get("ap") or 0) if not games else None, "playing_time_pct": playing_pct,
-            "playing_time_games": playing_games, "forecast_change": forecast, "forecast_source": source,
-            "lineup_gain": round(gain, 1), "market_trade": trading,
-            "projected_value_above_bid": margin, "components": {key: round(factor * BID_WEIGHTS[key], 1)
-                                                         for key, factor in factors.items()},
+            "score": score, "purchase_type": kind, "points_score": points, "trade_score": trade,
+            "fills_lineup_slot": adds_slot, "fixtures": fixtures, "position": player["pos"],
+            "expires_in": player["exs"],
+            "price": amount, "market_value": value, "last5_points": recent if games else None,
+            "point_games": games, "fallback_average": recent if not games else None,
+            "playing_time_pct": minutes, "playing_time_games": minute_games,
+            "forecast_change": forecast, "forecast_source": source, "projected_value_above_bid": margin,
+            "lineup_gain": round(gain, 1),
+            "components": {key: round(factor * POINTS_WEIGHTS[key], 1) for key, factor in components.items()},
         }
-        reason = "Schließt eine Lücke in der Startelf" if emergency else f"Startelf {gain:+.1f} gewichtete Punkte"
-        if trading and not emergency and gain < 5:
-            reason = f"Marktwert-Trade mit {margin:+,} € prognostiziertem Abstand zum Gebot".replace(",", ".")
         action = Action("bid", pid, f"market/{quote(pid, safe='')}/offers", {"price": amount}, amount,
                         player["exs"] + BID_SETTLEMENT_BUFFER)
         bids.append(Transfer(action, metrics, reason))
-    return sorted(bids, key=lambda option: (option.metrics["emergency"], option.metrics["lineup_gain"] >= 5,
-                                            option.metrics["market_trade"],
-                                            option.metrics["score"], -option.action.amount), reverse=True)
+    return sorted(bids, key=lambda bid: (
+        bid.metrics["fills_lineup_slot"],
+        bid.metrics["fills_lineup_slot"] and seconds_to_checkpoint is not None
+        and bid.metrics["expires_in"] <= seconds_to_checkpoint,
+        bid.metrics["score"], bid.metrics["purchase_type"] == "points", -bid.action.amount,
+    ), reverse=True)
 
 
-def sales_options(market, squad, selectable, options, form, playing_time, forecasts, target, injury_days, sale_offers):
-    listings = {str(player["i"]): player for player in market}
-    owned = {str(player["i"]): player for player in squad}
-    pending_ids = listings.keys() & owned.keys()
-    squad_without_listings = [player for pid, player in owned.items() if pid not in pending_ids]
-    protected = set(options[0][0]["players"]) if options else set()
-    typical_points = median([form.get(pid, (player.get("ap") or 0, 0))[0]
-                             for pid, player in owned.items()] or [0])
+def sales_options(market, squad, selectable, playing_time, form, forecasts, sale_offers, protected, debt):
+    listed = {str(player["i"]) for player in market}
+    slots = lineup_slots(selectable)
+    projected_elf = lineup_options(selectable, playing_time, form)
+    protected_ids = set(projected_elf[0][0]["players"]) if projected_elf else set()
     sales = []
-    for pid, player in owned.items():
-        value = player.get("mv")
-        status = player.get("st")
-        if pid in protected or type(value) is not int or value <= 0 or type(status) is not int or status < 0 or status & ~511:
+    for player in squad:
+        pid = str(player["i"])
+        value, status = player.get("mv"), player.get("st")
+        if type(value) is not int or value <= 0:
             continue
-        other = [p for p in squad_without_listings if str(p["i"]) != pid]
-        if len(other) < 11 or not any(p.get("pos") == player.get("pos") for p in other):
+        removal = [p for p in selectable if str(p["i"]) != pid]
+        if protected and lineup_slots(removal) < slots:
             continue
-        available_after = [p for p in selectable if str(p["i"]) != pid]
-        if options and not lineup_options(available_after, playing_time, form):
-            continue
-        if not options and status == 0 and pid not in pending_ids:
-            continue
-
-        recent, games = form.get(pid, (player.get("ap") or 0, 0))
-        playing_pct, playing_games = playing_time.get(pid, (None, 0))
         forecast, source = forecasts.get(pid, (None, None))
-        decline = (forecast / value) if forecast is not None else 0
-        injury = bool(status & (1 | 4)) and not bool(status & ~(1 | 2 | 4))
-        long_absence = bool(status & (64 | 128)) or (injury and injury_days.get(pid, 0) >= 7)
-        low_use = playing_pct is not None and playing_pct < 50 and playing_games >= 3
-        weak = (games >= 3 and recent < typical_points) or low_use
-        sportingly_expendable = (status == 0 or injury or long_absence)
-        serious_decline = decline <= (-.02 if source == "advisor" else -.03)
-        if long_absence:
-            reason, priority = "Längerer Ausfall oder aktuell ohne Team", 3
-        elif serious_decline and sportingly_expendable and (weak or injury):
-            reason, priority = "Deutlich negativer Marktwerttrend und geringer Kadernutzen", 2
-        elif weak and status == 0 and (
-            len(squad_without_listings) > target
-            or (len(squad_without_listings) == target and forecast is not None and forecast <= 0)
-        ):
-            reason, priority = "Schwache Reserve verkauft, um Geld und einen Kaderplatz freizumachen", 1
-        else:
+        injured = type(status) is int and status >= 0 and bool(status & (1 | 4 | 64 | 128))
+        declining = forecast is not None and forecast <= -max(25_000, value * (.02 if source == "advisor" else .03))
+        if not (injured or declining or debt):
             continue
-
-        sale_floor = max(1, round(value * .97), value + round(forecast)) if source == "advisor" and serious_decline else value
-        metrics = {
-            "priority": priority, "position": player.get("pos"), "status": status, "injury_days": injury_days.get(pid),
-            "market_value": value, "minimum_price": sale_floor, "last5_points": recent if games else None,
-            "point_games": games, "playing_time_pct": playing_pct, "forecast_change": forecast,
-            "forecast_source": source,
-        }
-        if pid in pending_ids:
+        if pid in listed:
             offers = sale_offers.get(pid, [])
-            priced = [(offer.get("uop", offer.get("price")), offer.get("i", offer.get("id")))
-                      for offer in offers if isinstance(offer, dict)]
-            valid = [(price, oid) for price, oid in priced if type(price) is int and price >= sale_floor and oid]
-            if not valid:
+            floor = max(1, round(value * .97), value + round(forecast)) if declining and source == "advisor" else value
+            acceptable = [(offer.get("uop", offer.get("price")), offer.get("i", offer.get("id")))
+                          for offer in offers if isinstance(offer, dict)]
+            acceptable = [(price, str(oid)) for price, oid in acceptable
+                          if type(price) is int and price >= floor and oid]
+            if not acceptable:
                 continue
-            price, offer_id = max(valid, key=lambda item: item[0])
-            route = f"market/{quote(pid, safe='')}/offers/{quote(str(offer_id), safe='')}/accept"
+            price, offer_id = max(acceptable)
+            route = f"market/{quote(pid, safe='')}/offers/{quote(offer_id, safe='')}/accept"
             action = Action("accept", pid, route, None, price, hold_seconds=3 * 86400)
         else:
-            action = Action("list", pid, "market", {"pi": pid, "prc": sale_floor}, sale_floor,
-                            hold_seconds=3 * 86400)
+            action = Action("list", pid, "market", {"pi": pid, "prc": value}, value, hold_seconds=3 * 86400)
+        reason = "Verletzt, in Reha oder ohne Team" if injured else (
+            "Deutlich fallende Marktwertprognose" if declining else "Konto für den Spieltag ins Plus bringen")
+        metrics = {"status": status, "injured": injured, "forecast_change": forecast, "forecast_source": source,
+                   "market_value": value, "lineup_player": pid in protected_ids}
         sales.append(Transfer(action, metrics, reason))
-    return sorted(sales, key=lambda option: (option.metrics["priority"], option.action.kind == "accept",
-                                             -(option.metrics["forecast_change"] or 0) / option.metrics["market_value"],
-                                             option.action.amount), reverse=True)
+    return sorted(sales, key=lambda sale: (
+        bool(debt) and sale.action.kind == "accept", sale.metrics["injured"],
+        not sale.metrics["lineup_player"], -(sale.metrics["forecast_change"] or 0) / sale.metrics["market_value"],
+        sale.action.amount), reverse=True)

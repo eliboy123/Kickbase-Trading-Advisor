@@ -15,6 +15,7 @@ const pointsFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 }
 const positions = { 1: "TW", 2: "ABW", 3: "MF", 4: "ANG" };
 const money = (value) => Number.isFinite(value) ? euros.format(value) : "–";
 let displayedMarket = null;
+let displayedScores = {};
 
 function fillTable(id, rows, columns, emptyMessage) {
   const elements = rows.map((row) => {
@@ -41,18 +42,25 @@ function renderMarket() {
   const filter = el("market-filter").value.trim().toLocaleLowerCase("de");
   const rows = (displayedMarket ?? [])
     .filter((player) => String(player.name).toLocaleLowerCase("de").includes(filter))
+    .sort((a, b) => (displayedScores[b.id]?.score ?? -1) - (displayedScores[a.id]?.score ?? -1))
     .map((player) => {
       const known = Number.isFinite(player.forecast) && Number.isFinite(player.market_value);
       const change = known ? player.forecast - player.market_value : null;
+      const score = displayedScores[player.id];
+      const opponents = score?.fixtures?.map(({team, location}) =>
+        `${team} (${location === "home" ? "H" : "A"})`).join(", ");
       return [
         player.name, money(player.market_value), money(player.asking_price), money(player.forecast),
         change === null ? "–" : (change > 0 ? "+" : "") + money(change),
-        { advisor: "Trading Advisor", trend: "Marktwert-Trend" }[player.forecast_source] ?? "Keine Daten"
+        { advisor: "Trading Advisor", trend: "Marktwert-Trend" }[player.forecast_source] ?? "Keine Daten",
+        Number.isFinite(score?.points_score) ? pointsFormat.format(score.points_score) : "–",
+        Number.isFinite(score?.trade_score) ? pointsFormat.format(score.trade_score) : "–",
+        opponents || "–"
       ];
     });
   const empty = displayedMarket === null ? "Noch kein Marktstand verfügbar."
     : filter ? "Keine Spieler gefunden." : "Der Transfermarkt ist leer.";
-  fillTable("market-inventory", rows, 6, empty);
+  fillTable("market-inventory", rows, 9, empty);
 }
 
 function renderOverview(data) {
@@ -69,6 +77,7 @@ function renderOverview(data) {
     fillTable(section, rows, 3, empty);
   }
   displayedMarket = overview?.market ?? null;
+  displayedScores = data.snapshot?.market_scores ?? {};
   renderMarket();
 
   const bids = overview?.bids ?? [];
@@ -125,6 +134,11 @@ function render(data) {
   set("source", last ? sourceNames[last.source] : "");
   const cadence = `Alle ${data.interval / 60} Minuten`;
   set("cadence", `${cadence} · ${data.llm_enabled ? "abwechselnd Spielregeln und Gemini" : "Gemini-Schlüssel fehlt"}`);
+  const friday = snapshot?.friday;
+  showNotice("friday-status", friday ? [
+    `Stichtag ${formatDate(friday.checkpoint)}`, `${friday.lineup_slots}/11 Startplätze besetzbar`,
+    friday.bids_unconfirmed ? "Offene Gebote werden geprüft" : `${money(friday.budget_after_bids)} nach offenen Geboten`
+  ].join(" · ") : "");
   el("chat-form").hidden = !data.chat_enabled;
   showNotice("chat-availability", data.chat_enabled ? "" : "Der Chat braucht einen Gemini-Schlüssel und einen Dashboard-Zugriffscode.");
 

@@ -41,19 +41,10 @@ def choose(api_key, context):
     raw = generate(
         api_key,
         (
-            "Du betreust ein Fantasy-Fußballteam. Wähle ausschließlich aus den "
-            "nummerierten, bereits geprüften Optionen. Die Gebote sind nach Gesamtbewertung sortiert; "
-            "die Gewichte und Beiträge stehen im Kontext. Traden ist auch Kapitalaufbau: Ein voller Kader "
-            "oder eine gute Formation sind allein kein Grund, geprüfte Marktwert-Trades abzulehnen. "
-            "Bei market_trade prüfe projected_value_above_bid als erwarteten Abstand, keinen sicheren Gewinn. "
-            "Nutze gute Verkaufskandidaten zur Rotation. Bei -1 nenne ein konkretes Hindernis. "
-            "Bevorzuge eine vollständige Elf und danach "
-            "höheren Punktgewinn in der Startelf. Niedrige Preise sind nur ein kleiner Zusatzvorteil. "
-            "Unbekannte Werte sind keine schlechten Beobachtungen. Bevorzuge bei Verkäufen länger "
-            "ausfallende Spieler, schwache Bankspieler mit sinkendem Marktwert und gute Angebote für "
-            "solche Spieler. Vermeide Verkäufe ohne sachliches Signal. Zähle erwartete Erlöse erst nach "
-            "dem Verkauf zum Budget. Wähle -1 für kein Gebot, keinen Verkauf oder bei fehlenden "
-            "Formationen. Begründe die Wahl in einem kurzen deutschen Satz."
+            "Wähle die beste vollständige Startelf aus den nummerierten Formationen. "
+            "Bevorzuge mehr erwartete Punkte und höhere Einsatzzeit. Wähle -1, wenn keine Formation "
+            "verfügbar ist. Der Transferplan im Kontext steht fest. Begründe die Formation oder den "
+            "Grund für eine fehlende Elf in einem kurzen deutschen Satz."
         ),
         [{"parts": [{"text": json.dumps(context, ensure_ascii=False)}]}],
         {
@@ -63,24 +54,20 @@ def choose(api_key, context):
                 "type": "object",
                 "properties": {
                     "formation": {"type": "integer"},
-                    "bid": {"type": "integer"},
-                    "sale": {"type": "integer"},
                     "reason": {"type": "string"},
                 },
-                "required": ["formation", "bid", "sale", "reason"],
+                "required": ["formation", "reason"],
             },
         },
     )
     decision = json.loads(raw)
-    formation, bid, sale, reason = (decision[field] for field in ("formation", "bid", "sale", "reason"))
+    formation, reason = decision["formation"], decision["reason"]
     formations = context["formations"]
     if (type(formation) is not int
             or (not 0 <= formation < len(formations) if formations else formation != -1)
-            or type(bid) is not int or not -1 <= bid < len(context["bids"])
-            or type(sale) is not int or not -1 <= sale < len(context["sales"])
             or not isinstance(reason, str) or not reason.strip()):
         raise ValueError("Gemini hat eine ungültige Aktion gewählt")
-    return formation, bid, sale, " ".join(reason.split())[:300]
+    return formation, " ".join(reason.split())[:300]
 
 
 def answer(api_key, context, messages):
