@@ -95,16 +95,42 @@ def market_candidates(market, owned, pending_ids, available):
                 yield player
 
 
-def bid_options(market, selectable, form, playing_time, forecasts, matchups, seconds_to_checkpoint=None):
+def overpay_band(value):
+    """Return the default limits in hundredths of a percentage point."""
+    if value < 5_000_000:
+        return 100, 300
+    if value < 12_500_000:
+        return 300, 900
+    if value < 28_000_000:
+        return 300, 750
+    return 200, 750
+
+
+def bid_price(value, asking_price, roll, priority, limit):
+    low, high = overpay_band(value)
+    if priority == "top":
+        high += 550
+    bps = low + int(roll * (high - low + 1))
+    minimum = max(value, asking_price)
+    if limit < minimum:
+        return None
+    return min(limit, max(minimum, (value * (10_000 + bps) + 9999) // 10_000))
+
+
+def overpay_percentage(amount, value):
+    return round(100 * (amount - value) / value, 2)
+
+
+def bid_options(market, selectable, form, playing_time, forecasts, matchups, rolls, available,
+                seconds_to_checkpoint=None):
     options = lineup_options(selectable, playing_time, form)
     slots = lineup_slots(selectable)
     bids = []
     for player in market:
         pid = str(player["i"])
         value = player["mv"]
-        amount = max(value, player.get("prc", player.get("price")))
+        ask = player.get("prc", player.get("price"))
         forecast, source = forecasts.get(pid, (None, None))
-        margin = value + forecast - amount if forecast is not None else None
         recent, games = form.get(pid, (player.get("ap") or 0, 0))
         minutes, minute_games = playing_time.get(pid, (None, 0))
         fixtures = matchups.get(pid, [])
@@ -123,18 +149,32 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, sec
             "squad_upgrade": 1 if adds_slot else clamp(gain / 40),
         }
         points = round(sum(POINTS_WEIGHTS[key] * factor for key, factor in components.items()), 1)
-        trade = (round(65 * clamp(margin / amount / .10) + 35 * clamp(margin / 500_000), 1)
-                 if source == "advisor" and margin >= max(50_000, amount * .02) and forecast > 0 else None)
         points_score = points if adds_slot or gain >= 5 or (depth and points >= 60) else None
-        if points_score is None and trade is None:
+        top = (points_score is not None and points >= 75 and games >= 3 and recent >= 130
+               and len(fixtures) >= 2 and all(match["ease"] >= .65 for match in fixtures))
+        sport_priority = "top" if top else "high"
+        sport_price = bid_price(value, ask, rolls[pid], sport_priority, available) if points_score is not None else None
+        trade, trade_price = None, None
+        if source == "advisor" and forecast is not None and forecast > 0:
+            expected_value = value + forecast
+            limit = min(available, int(expected_value - 50_000), int(expected_value * 100 // 102))
+            trade_price = bid_price(value, ask, rolls[pid], "mid", limit)
+            if trade_price is not None:
+                margin = expected_value - trade_price
+                trade = round(65 * clamp(margin / trade_price / .10) + 35 * clamp(margin / 500_000), 1)
+        if sport_price is None and trade_price is None:
             continue
-        kind = "points" if adds_slot or (points_score is not None and points_score >= (trade or 0)) else "trade"
-        score = points_score if kind == "points" else trade
+        if sport_price is not None and (adds_slot or top or trade is None or points_score >= trade):
+            kind, priority, amount, score = "points", sport_priority, sport_price, points_score
+        else:
+            kind, priority, amount, score = "trade", "mid", trade_price, trade
+        margin = value + forecast - amount if forecast is not None else None
         reason = ("Füllt einen fehlenden Platz in der Startelf" if adds_slot else
                   f"Sportliche Verstärkung mit {points:.1f}/100 Punkten" if kind == "points" else
                   f"Marktwert-Trade mit {margin:+,} € prognostiziertem Abstand zum Gebot".replace(",", "."))
         metrics = {
-            "score": score, "purchase_type": kind, "points_score": points, "trade_score": trade,
+            "score": score, "purchase_type": kind, "priority": priority, "points_score": points, "trade_score": trade,
+            "overpay_pct": overpay_percentage(amount, value),
             "fills_lineup_slot": adds_slot, "fixtures": fixtures, "position": player["pos"],
             "expires_in": player["exs"],
             "price": amount, "market_value": value, "last5_points": recent if games else None,
@@ -151,12 +191,12 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, sec
         bid.metrics["fills_lineup_slot"],
         bid.metrics["fills_lineup_slot"] and seconds_to_checkpoint is not None
         and bid.metrics["expires_in"] <= seconds_to_checkpoint,
-        bid.metrics["score"], bid.metrics["purchase_type"] == "points", -bid.action.amount,
+        bid.metrics["priority"] == "top", bid.metrics["priority"] == "high",
+        bid.metrics["score"], -bid.action.amount,
     ), reverse=True)
 
 
-def sales_options(market, squad, selectable, playing_time, form, forecasts, sale_offers, protected, debt):
-    listed = {str(player["i"]) for player in market}
+def sales_options(squad, selectable, playing_time, form, forecasts, protected, debt):
     slots = lineup_slots(selectable)
     projected_elf = lineup_options(selectable, playing_time, form)
     protected_ids = set(projected_elf[0][0]["players"]) if projected_elf else set()
@@ -174,26 +214,13 @@ def sales_options(market, squad, selectable, playing_time, form, forecasts, sale
         declining = forecast is not None and forecast <= -max(25_000, value * (.02 if source == "advisor" else .03))
         if not (injured or declining or debt):
             continue
-        if pid in listed:
-            offers = sale_offers.get(pid, [])
-            floor = max(1, round(value * .97), value + round(forecast)) if declining and source == "advisor" else value
-            acceptable = [(offer.get("uop", offer.get("price")), offer.get("i", offer.get("id")))
-                          for offer in offers if isinstance(offer, dict)]
-            acceptable = [(price, str(oid)) for price, oid in acceptable
-                          if type(price) is int and price >= floor and oid]
-            if not acceptable:
-                continue
-            price, offer_id = max(acceptable)
-            route = f"market/{quote(pid, safe='')}/offers/{quote(offer_id, safe='')}/accept"
-            action = Action("accept", pid, route, None, price, hold_seconds=3 * 86400)
-        else:
-            action = Action("list", pid, "market", {"pi": pid, "prc": value}, value, hold_seconds=3 * 86400)
+        action = Action("sell", pid, f"market/{quote(pid, safe='')}/sell", None, value, hold_seconds=3 * 86400)
         reason = "Verletzt, in Reha oder ohne Team" if injured else (
             "Deutlich fallende Marktwertprognose" if declining else "Konto für den Spieltag ins Plus bringen")
         metrics = {"status": status, "injured": injured, "forecast_change": forecast, "forecast_source": source,
                    "market_value": value, "lineup_player": pid in protected_ids}
         sales.append(Transfer(action, metrics, reason))
     return sorted(sales, key=lambda sale: (
-        bool(debt) and sale.action.kind == "accept", sale.metrics["injured"],
+        sale.metrics["injured"],
         not sale.metrics["lineup_player"], -(sale.metrics["forecast_change"] or 0) / sale.metrics["market_value"],
         sale.action.amount), reverse=True)

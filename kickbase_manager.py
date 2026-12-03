@@ -10,6 +10,7 @@ import logging
 import math
 import os
 from pathlib import Path
+from random import random
 import sqlite3
 import subprocess
 import sys
@@ -29,8 +30,8 @@ from manager_forecast import forecast_attempt_key
 from manager_github_forecast import load_state
 from manager_overview import Overview, actual_selection, player_name
 from manager_strategy import (
-    Action, POINTS_WEIGHTS, TRADE_WEIGHTS, bid_options, friday_window, lineup_options,
-    lineup_slots, market_candidates, sales_options,
+    Action, BID_SETTLEMENT_BUFFER, POINTS_WEIGHTS, TRADE_WEIGHTS, Transfer, bid_options,
+    friday_window, lineup_options, lineup_slots, market_candidates, overpay_percentage, sales_options,
 )
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
@@ -310,7 +311,8 @@ class Manager:
         if not self.live:
             return
 
-        response = requests.post(
+        send = requests.delete if action.kind == "withdraw_bid" else requests.post
+        response = send(
             f"{self.base}/{action.path}", json=action.body,
             headers={"Authorization": f"Bearer {self.token}"},
             timeout=20, allow_redirects=False,
@@ -320,8 +322,17 @@ class Manager:
                 self.token = None
             # Keep uncertain writes in the journal so a timeout or restart cannot repeat them.
             raise ValueError(f"{action.kind}: Kickbase HTTP {response.status_code}")
-        self.db.execute("UPDATE actions SET state = 'sent' WHERE rowid = ?", (cursor.lastrowid,))
-        self.db.commit()
+        with self.db:
+            self.db.execute("UPDATE actions SET state = 'sent' WHERE rowid = ?", (cursor.lastrowid,))
+            if action.kind == "withdraw_bid":
+                self.db.execute("""
+                    UPDATE actions SET until_at = ? WHERE account = ? AND league = ?
+                    AND target = ? AND kind IN ('bid', 'withdraw_bid') AND until_at > ?
+                """, (now, self.account_key, self.league, action.key, now))
+                self.db.execute(
+                    "DELETE FROM overview_cache WHERE scope = ? AND resource = ?",
+                    (self.overview.scope, f"offers:{action.key}"),
+                )
         LOG.info("sent %s %s", action.kind, action.key)
 
     def cycle(self, manual=False):
@@ -373,24 +384,45 @@ class Manager:
         checkpoint, protected = friday_window(local_now)
         advisor = load_forecast(self.forecast)
         forecasts = self.overview.forecasts(self.token, [*squad, *market], advisor, local_now.date(), now)
-        sale_offers = {}
-        overview = self.overview.collect(self.token, current, squad, market, {}, forecasts, active, now,
-                                         sale_offers=sale_offers)
+        overview = self.overview.collect(self.token, current, squad, market, {}, forecasts, active, now)
 
         open_bids = {pid: amount for kind, pid, amount in active if kind == "bid" and pid not in owned}
+        confirmed_bids = {}
         for entry in overview["bids"]:
             if entry["amount"] is not None:
-                open_bids[entry["id"]] = max(entry["amount"], open_bids.get(entry["id"], 0))
+                if entry["source"] == "kickbase":
+                    confirmed_bids.setdefault(entry["id"], []).append(entry)
+                else:
+                    open_bids[entry["id"]] = max(entry["amount"], open_bids.get(entry["id"], 0))
+        for pid, offers in confirmed_bids.items():
+            open_bids[pid] = max(sum(offer["amount"] for offer in offers), open_bids.get(pid, 0))
         unknown_commitments = (not overview["bids_identified"] or overview["bids_partial"]
                                or any(bid["amount"] is None for bid in overview["bids"]))
         locked_funds = sum(open_bids.values())
         available = max(0, budget - locked_funds - 1) if not unknown_commitments else 0
         candidates = list(market_candidates(market, owned, open_bids, available))
-        matchups = self.overview.matchups(self.token, candidates, local_now.date(), now)
-        playing_time, points = self.squad_form(squad, candidates)
+        stale_bids = []
+        if not unknown_commitments and budget > locked_funds:
+            for player in market:
+                pid = str(player["i"])
+                own_offers = confirmed_bids.get(pid, [])
+                if len(own_offers) != 1 or pid in owned or ("withdraw_bid", pid) in keys:
+                    continue
+                own_offer = own_offers[0]
+                value, expiry = player.get("mv"), player.get("exs")
+                if type(value) is not int or value <= own_offer["amount"] or type(expiry) is not int or expiry <= 0:
+                    continue
+                if own_offer.get("offer_id"):
+                    stale_bids.append((player, own_offer))
+                else:
+                    LOG.info("Gebot unter Marktwert für %s: Angebots-ID fehlt", pid)
+        analysis_pool = [*candidates, *(player for player, _ in stale_bids)]
+        rolls = {str(player["i"]): random() for player in analysis_pool}
+        matchups = self.overview.matchups(self.token, analysis_pool, local_now.date(), now)
+        playing_time, points = self.squad_form(squad, analysis_pool)
         debt = max(0, 1 + locked_funds - budget) if protected else 0
-        sales = sales_options(market, squad, selectable, playing_time, points, forecasts, sale_offers, protected, debt)
-        sales = [sale for sale in sales if (sale.action.kind, sale.action.key) not in keys]
+        sales = sales_options(squad, selectable, playing_time, points, forecasts, protected, debt)
+        sales = [sale for sale in sales if not any((kind, sale.action.key) in keys for kind in ("sell", "accept"))]
         sale = sales[0] if sales else None
 
         # Open bids can improve future coverage, but cannot secure the actual lineup.
@@ -399,10 +431,43 @@ class Manager:
         projected = [*remaining_squad, *(p for p in market if str(p["i"]) in open_bids
                      and (seconds_to_checkpoint is None
                           or type(p.get("exs")) is int and p["exs"] <= seconds_to_checkpoint))]
-        ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, seconds_to_checkpoint)
+        remaining_budget = available
+        replacements = []
+        for player, old in stale_bids:
+            pid = str(player["i"])
+            limit = remaining_budget + open_bids[pid]
+            eligible = list(market_candidates([player], owned, (), limit))
+            without_player = [p for p in projected if str(p["i"]) != pid]
+            ranked = bid_options(eligible, without_player, points, playing_time, forecasts, matchups, rolls, limit)
+            route = f"market/{quote(pid, safe='')}/offers"
+            expiry = player["exs"]
+            if ranked:
+                bid = ranked[0]
+            else:
+                # Maintain an existing bid even if it is no longer eligible as a new purchase.
+                value = player["mv"]
+                asking = player.get("prc", player.get("price"))
+                if type(asking) is not int or asking <= 0:
+                    continue
+                amount = max(value, asking)
+                if amount > limit:
+                    LOG.info("Gebot unter Marktwert für %s: Budget für Erhöhung fehlt", pid)
+                    continue
+                bid = Transfer(Action("bid", pid, route, {"price": amount}, amount,
+                                      expiry + BID_SETTLEMENT_BUFFER),
+                               {"price": amount, "expires_in": expiry, "market_value": value, "priority": "mid",
+                                "overpay_pct": overpay_percentage(amount, value)},
+                               "Vorhandenes Gebot an den Marktwert anpassen")
+            remaining_budget -= max(0, bid.action.amount - open_bids[pid])
+            withdraw = Action("withdraw_bid", pid, f"{route}/{quote(old['offer_id'], safe='')}", None,
+                              old["amount"], expiry + BID_SETTLEMENT_BUFFER)
+            replacements.append((withdraw, bid))
+
+        candidates = list(market_candidates(candidates, owned, open_bids, remaining_budget))
+        ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
+                              remaining_budget, seconds_to_checkpoint)
         market_scores = {bid.action.key: bid.metrics for bid in ranking}
         bids = []
-        remaining_budget = available
         while ranking:
             best = ranking[0]
             bids.append(best)
@@ -410,7 +475,8 @@ class Manager:
             projected.append(next(player for player in candidates if str(player["i"]) == best.action.key))
             candidates = [p for p in candidates if str(p["i"]) != best.action.key
                           and max(p["mv"], p.get("prc", p.get("price"))) <= remaining_budget]
-            ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, seconds_to_checkpoint)
+            ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
+                                  remaining_budget, seconds_to_checkpoint)
 
         # The rule-based trade plan is applied on every cycle, including during Gemini outages.
         formation_options = lineup_options(remaining_squad, playing_time, points) if budget >= 0 else []
@@ -432,6 +498,10 @@ class Manager:
             "transfer_plan": [
                 {"kind": plan.action.kind, "player": names[plan.action.key], "reason": plan.reason, **plan.metrics}
                 for plan in [*([sale] if sale else []), *bids]
+            ] + [
+                {**bid.metrics, "kind": "raise_bid", "player": names[bid.action.key], "old_price": withdraw.amount,
+                 "reason": "Bisheriges Gebot liegt unter dem aktuellen Marktwert"}
+                for withdraw, bid in replacements
             ],
             "playing_time": {pid: {"percentage": percentage, "games": games}
                              for pid, (percentage, games) in playing_time.items()},
@@ -452,13 +522,21 @@ class Manager:
                     LOG.info("Transferauswahl %s %s: %s", sale.action.kind, sale.action.key, sale.reason)
                     self.execute(sale.action, int(time.time()))
 
+            for withdraw, bid in replacements:
+                write_time = int(time.time())
+                if write_time + 20 >= now + bid.metrics["expires_in"]:
+                    continue
+                LOG.info("Transferauswahl Gebot %s erhöhen: %d → %d", bid.action.key, withdraw.amount, bid.action.amount)
+                self.execute(withdraw, write_time)
+                self.execute(bid.action, int(time.time()))
+
             for bid in bids:
                 write_time = int(time.time())
                 if write_time >= now + bid.metrics["expires_in"]:
                     continue
                 LOG.info("Transferauswahl Gebot %s: %s", bid.action.key, bid.reason)
                 self.execute(bid.action, write_time)
-            if not bids and not sale:
+            if not bids and not sale and not replacements:
                 LOG.info("Keine Transfers: %s",
                          "offene Gebote nicht vollständig bestätigt" if unknown_commitments
                          else "kein passender Kauf oder Verkauf verfügbar")

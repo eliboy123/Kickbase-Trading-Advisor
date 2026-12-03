@@ -259,7 +259,7 @@ class Overview:
         self.db.commit()
         return result
 
-    def collect(self, token, current, squad, market, form, forecasts, active, now, *, fetch=True, sale_offers=None):
+    def collect(self, token, current, squad, market, form, forecasts, active, now, *, fetch=True):
         # Competing reads are bounded separately from the transfer decisions.
         deadline = time.monotonic() + (10 if fetch else 0)
 
@@ -288,8 +288,10 @@ class Overview:
         owned = {str(item["i"]) for item in squad}
         for item in market:
             pid = str(item["i"])
-            offers = offer_list(item)
-            if (offers is None and (pid in tracked or item.get("ofc", 0))) or (sale_offers is not None and pid in owned and not offers):
+            offers = [] if pid in owned else offer_list(item)
+            if pid not in owned and ((offers is None and (pid in tracked or item.get("ofc", 0)))
+                                     or any(not (offer.get("i") or offer.get("id") or offer.get("oid"))
+                                            for offer in offers or [])):
                 detailed_offers, _ = self.cached(
                     f"offers:{pid}", 120,
                     lambda: offer_list(get(f"{self.base}/players/{quote(pid, safe='')}/transfers")),
@@ -297,22 +299,20 @@ class Overview:
                 )
                 if detailed_offers is not None:
                     offers = detailed_offers
-            if pid in owned:
-                if sale_offers is not None and offers is not None:
-                    sale_offers[pid] = offers
-                offers = []
             if offers is None and item.get("ofc"):
                 bids_partial = True
             for offer in offers or []:
                 bidder = offer.get("u") or offer.get("uoid")
-                is_own = ((bool(bidder) and owner.get("i") is not None and str(bidder) == str(owner["i"]))
-                          or (bool(own_name) and offer.get("unm") == own_name))
+                is_own = (str(bidder) == str(owner["i"]) if bidder and owner.get("i") is not None
+                          else bool(own_name) and offer.get("unm") == own_name)
                 if not bidder and not offer.get("unm"):
                     bids_partial = True
                 if is_own:
                     confirmed.add(pid)
+                    offer_id = offer.get("i") or offer.get("id") or offer.get("oid")
                     bids.append({"id": pid, "player": player_name(item), "amount": euro_amount(offer.get("uop", offer.get("price"))),
-                                 "expires": item.get("exs"), "source": "kickbase"})
+                                 "expires": item.get("exs"), "source": "kickbase",
+                                 "offer_id": str(offer_id) if offer_id else None})
             if pid in tracked and pid not in confirmed:
                 bids.append({"id": pid, "player": player_name(item), "amount": tracked[pid],
                              "expires": item.get("exs"), "source": "journal"})

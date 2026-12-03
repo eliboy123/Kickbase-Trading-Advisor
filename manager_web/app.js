@@ -8,10 +8,16 @@ const sourceNames = {
   rules: "Spielregeln", manual: "Manuell · Spielregeln", gemini: "Gemini", fallback: "Spielregeln · Ersatzlauf",
   gemini_pending: "Gemini läuft", scheduled: "Gemini vorgesehen"
 };
-const actionNames = { lineup: "Aufstellung", bid: "Gebot", list: "Einstellen", accept: "Angebot annehmen" };
+const actionNames = {
+  lineup: "Aufstellung", bid: "Gebot", raise_bid: "Gebot erhöhen", withdraw_bid: "Gebot zurückziehen",
+  sell: "Sofortverkauf", list: "Einstellen", accept: "Angebot annehmen"
+};
+const priorities = { mid: "Mid", high: "High", top: "Top Priority" };
+const priorityOrder = { mid: 1, high: 2, top: 3 };
 const states = { attempted: "Ausgang offen", sent: "Bestätigt", simulated: "Simuliert" };
 
 const pointsFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
+const premiumFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 2 });
 const positions = { 1: "TW", 2: "ABW", 3: "MF", 4: "ANG" };
 const money = (value) => Number.isFinite(value) ? euros.format(value) : "–";
 let displayedMarket = null;
@@ -42,7 +48,13 @@ function renderMarket() {
   const filter = el("market-filter").value.trim().toLocaleLowerCase("de");
   const rows = (displayedMarket ?? [])
     .filter((player) => String(player.name).toLocaleLowerCase("de").includes(filter))
-    .sort((a, b) => (displayedScores[b.id]?.score ?? -1) - (displayedScores[a.id]?.score ?? -1))
+    .sort((a, b) => {
+      const first = displayedScores[a.id];
+      const second = displayedScores[b.id];
+      return Number(second?.fills_lineup_slot ?? false) - Number(first?.fills_lineup_slot ?? false)
+        || (priorityOrder[second?.priority] ?? 0) - (priorityOrder[first?.priority] ?? 0)
+        || (second?.score ?? -1) - (first?.score ?? -1);
+    })
     .map((player) => {
       const known = Number.isFinite(player.forecast) && Number.isFinite(player.market_value);
       const change = known ? player.forecast - player.market_value : null;
@@ -153,7 +165,9 @@ function render(data) {
     const detail = document.createElement("p");
     const score = Number.isFinite(plan.score) ? `${pointsFormat.format(plan.score)}/100` : "";
     const change = Number.isFinite(plan.forecast_change) ? `MW-Trend ${money(plan.forecast_change)}` : "";
-    detail.textContent = [plan.reason, score, change].filter(Boolean).join(" · ");
+    const price = Number.isFinite(plan.price) ? money(plan.price) : "";
+    const overpay = Number.isFinite(plan.overpay_pct) ? `+${premiumFormat.format(plan.overpay_pct)} %` : "";
+    detail.textContent = [plan.reason, priorities[plan.priority], score, price, overpay, change].filter(Boolean).join(" · ");
     row.append(title, detail);
     return row;
   }));
