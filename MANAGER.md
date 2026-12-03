@@ -39,7 +39,7 @@ Wenn die App schon installiert ist, aktualisiere den Branch mit `sudo git pull -
 
 Hinterlege einen Schlüssel eines Gemini-API-Projekts ohne aktivierte Abrechnung als `KICK_GEMINI_API_KEY` in der lokalen `.env`. Der Manager nutzt Gemini 3.1 Flash-Lite. Free-Tier-Verfügbarkeit und Projektlimits können sich ändern und sind in Google AI Studio einsehbar. Das Manager-Journal begrenzt die Anfragen zusätzlich auf 16 innerhalb von 24 Stunden. Aktiviere keine Abrechnung, wenn ausschließlich kostenlose Nutzung gewünscht ist.
 
-Bei jedem zweiten automatischen Durchlauf kann Gemini die Aufstellung aus den geprüften vollständigen Formationen auswählen. Der Manager plant und führt die Transfers in jedem Zyklus anhand der Bewertungen aus. Bei fehlendem Schlüssel, Limit, Zeitüberschreitung oder ungültiger Antwort bestimmt die höchste gewichtete Punktzahl die Aufstellung. Der Takt zählt im SQLite-Journal über Neustarts hinweg für dieselbe Liga und denselben Account.
+Bei jedem zweiten automatischen Durchlauf entscheidet Gemini über Aufstellung, Gebote und Direktverkauf, wenn eine Auswahl ansteht. Der Manager erstellt die zulässigen Optionen, prüft die ausgewählten Gebote gegen das gemeinsame Budget und führt die Auswahl im Live-Modus in Kickbase aus. Erhöhungen bestehender Gebote unter Marktwert laufen weiterhin nach den Preisregeln. Bei fehlendem Schlüssel, Limit, Zeitüberschreitung oder ungültiger Antwort übernimmt der regelbasierte Durchlauf. Der Takt zählt im SQLite-Journal über Neustarts hinweg für dieselbe Liga und denselben Account.
 
 [Gemini API-Preise und Free Tier](https://ai.google.dev/gemini-api/docs/pricing) · [API-Schlüssel verwalten](https://aistudio.google.com/apikey)
 
@@ -53,7 +53,7 @@ Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entsche
 
 Der Chat wird verfügbar, sobald `KICK_GEMINI_API_KEY` und `KICK_UI_CONTROL_TOKEN` gesetzt sind. Gib im Abschnitt **Gemini-Chat** denselben Dashboard-Zugriffscode wie für den manuellen Start ein. Du kannst zum Beispiel nach auffälligen Marktwertprognosen oder Gründen für eine Transferentscheidung fragen.
 
-Mit jeder Frage erhält Gemini den letzten gespeicherten Stand deiner Liga, die jüngsten Läufe und Spielaktionen sowie bis zu drei vorherige Frage-Antwort-Paare. Der Chat hat ausschließlich lesenden Zugriff auf die Ligadaten. Das Gespräch bleibt im Browser-Tab und wird beim Neuladen geleert. Der Manager erlaubt bis zu acht Chat-Anfragen innerhalb von 24 Stunden, zusätzlich zu den 16 Anfragen für automatische Entscheidungen. Beide nutzen das API-Kontingent desselben Gemini-Projekts.
+Mit jeder Frage erhält Gemini den letzten gespeicherten Stand deiner Liga, die jüngsten Läufe und Spielaktionen sowie bis zu drei vorherige Frage-Antwort-Paare. Der Chat berichtet über den Stand und die Entscheidungen des automatisch handelnden Managers. Das Gespräch bleibt im Browser-Tab und wird beim Neuladen geleert. Der Manager erlaubt bis zu acht Chat-Anfragen innerhalb von 24 Stunden, zusätzlich zu den 16 Anfragen für automatische Entscheidungen. Beide nutzen das API-Kontingent desselben Gemini-Projekts.
 
 ### Einsatzzeit-Schätzung für die Aufstellung
 

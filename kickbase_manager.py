@@ -243,9 +243,15 @@ class Manager:
         )
         self.db.commit()
 
-    def reason(self, number, now, use_gemini, options, bids, sales, squad, available, playing_time):
+    def decide(self, number, now, use_gemini, formations, sales, bids, bid_budget, fallback_bids, names, playing_time):
+        sale_index = 0 if sales else -1
+        fallback = (sale_index, 0 if formations[sale_index] else -1, fallback_bids)
         if not use_gemini:
-            return 0
+            return fallback
+        if not sales and not bids and len(formations[-1]) <= 1:
+            self.record_cycle(number, source="rules", reason="Keine Auswahl zwischen mehreren Spielaktionen.")
+            return fallback
+
         source = "fallback"
         explanation = "Gemini-Schlüssel fehlt."
         requests_today = self.db.execute(
@@ -255,35 +261,38 @@ class Manager:
             explanation = "Tageslimit des Managers erreicht."
         elif self.llm_key:
             self.record_cycle(number, requested=1, source="gemini_pending")
+            lineup_options = {
+                sale_index: [{
+                    "index": index, "shape": lineup["type"], "points": score,
+                    "players": [{"name": names.get(pid, pid), "playing_time_pct": playing_time.get(pid, (None, 0))[0]}
+                                for pid in lineup["players"]],
+                } for index, (lineup, score) in enumerate(options)]
+                for sale_index, options in formations.items()
+            }
             context = {
-                "available_budget": available,
-                "squad_size": len(squad),
+                "bid_budget": bid_budget,
                 "friday_checkpoint": "Freitag 15:30 Europe/Berlin",
-                "positions_available": {
-                    pos: sum(player.get("pos") == pos and player.get("st") == 0 for player in squad)
-                    for pos in range(1, 5)
-                },
-                "formations": [
-                    {"index": i, "shape": lineup["type"], "points": score,
-                     "playing_time_pct": [playing_time.get(pid, (None, 0))[0] for pid in lineup["players"]]}
-                    for i, (lineup, score) in enumerate(options)
-                ],
+                "formations_without_sale": lineup_options[-1],
                 "points_weights": POINTS_WEIGHTS,
                 "trade_weights": TRADE_WEIGHTS,
-                "bids": [{"index": i, **bid.metrics, "reason": bid.reason} for i, bid in enumerate(bids)],
-                "sales": [{"index": i, "action": sale.action.kind, "amount": sale.action.amount,
-                           **sale.metrics, "reason": sale.reason} for i, sale in enumerate(sales)],
+                "bids": [{"index": i, "player_id": bid.action.key, "player": names[bid.action.key],
+                          **bid.metrics, "reason": bid.reason} for i, bid in enumerate(bids)],
+                "sales": [{"index": i, "player": names[sale.action.key], "amount": sale.action.amount,
+                           **sale.metrics, "reason": sale.reason, "formations": lineup_options[i]}
+                          for i, sale in enumerate(sales)],
             }
             try:
-                formation, explanation = choose(self.llm_key, context)
+                sale_index, formation, bid_indices, explanation = choose(self.llm_key, context)
                 self.record_cycle(number, source="gemini", reason=explanation)
-                return formation
+                LOG.info("Gemini-Entscheidung: %d Gebote, %d Direktverkäufe, Aufstellung %s",
+                         len(bid_indices), int(sale_index >= 0), "gewählt" if formation >= 0 else "offen")
+                return sale_index, formation, [bids[index] for index in bid_indices]
             except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as error:
                 # The provider URL, key, and raw response are never passed to logs or the UI.
                 explanation = str(error) if str(error).startswith("Gemini HTTP ") else "Gemini nicht verfügbar oder Antwort ungültig."
         self.record_cycle(number, source=source, reason=explanation)
         LOG.info("Regelbasierter Ersatzlauf: %s", explanation)
-        return 0
+        return fallback
 
     def connect(self):
         token = login(self.account, self.password)
@@ -464,13 +473,15 @@ class Manager:
             replacements.append((withdraw, bid))
 
         candidates = list(market_candidates(candidates, owned, open_bids, remaining_budget))
+        bid_budget = remaining_budget
         ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
                               remaining_budget, seconds_to_checkpoint)
         market_scores = {bid.action.key: bid.metrics for bid in ranking}
-        bids = []
+        model_bids = ranking
+        fallback_bids = []
         while ranking:
             best = ranking[0]
-            bids.append(best)
+            fallback_bids.append(best)
             remaining_budget -= best.action.amount
             projected.append(next(player for player in candidates if str(player["i"]) == best.action.key))
             candidates = [p for p in candidates if str(p["i"]) != best.action.key
@@ -478,15 +489,18 @@ class Manager:
             ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
                                   remaining_budget, seconds_to_checkpoint)
 
-        # The rule-based trade plan is applied on every cycle, including during Gemini outages.
-        formation_options = lineup_options(remaining_squad, playing_time, points) if budget >= 0 else []
-        if not formation_options and protected and budget >= 0:
-            formation_options = lineup_options(selectable, playing_time, points)
-        formation_index = self.reason(
-            number, now, use_gemini, formation_options, bids[:8], [sale] if sale else [], squad, available, playing_time
-        )
-        lineup = formation_options[formation_index][0] if formation_options else None
         names = {str(player["i"]): player_name(player) for player in [*market, *squad]}
+        sale_choices = sales[:5]
+        formations = {-1: lineup_options(selectable, playing_time, points) if budget >= 0 else []}
+        for index, candidate_sale in enumerate(sale_choices):
+            available_players = [p for p in selectable if str(p["i"]) != candidate_sale.action.key]
+            formations[index] = lineup_options(available_players, playing_time, points) if budget >= 0 else []
+        sale_index, formation_index, bids = self.decide(
+            number, now, use_gemini, formations, sale_choices, model_bids, bid_budget, fallback_bids, names, playing_time
+        )
+        sale = sale_choices[sale_index] if sale_index >= 0 else None
+        remaining_squad = [p for p in selectable if not sale or str(p["i"]) != sale.action.key]
+        lineup = formations[sale_index][formation_index][0] if formation_index >= 0 else None
         snapshot = {
             "market_count": len(market), "squad_count": len(squad),
             "available": available, "budget": budget, "locked_funds": locked_funds,

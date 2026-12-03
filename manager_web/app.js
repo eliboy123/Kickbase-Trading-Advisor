@@ -5,7 +5,7 @@ const euros = new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR
 const formatTime = (time) => new Date(time * 1000).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Berlin" });
 const formatDate = (time) => new Date(time * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Berlin" });
 const sourceNames = {
-  rules: "Spielregeln", manual: "Manuell · Spielregeln", gemini: "Gemini", fallback: "Spielregeln · Ersatzlauf",
+  rules: "Spielregeln", manual: "Manuell · Spielregeln", gemini: "Von Gemini entschieden", fallback: "Spielregeln · Ersatzlauf",
   gemini_pending: "Gemini läuft", scheduled: "Gemini vorgesehen"
 };
 const actionNames = {
