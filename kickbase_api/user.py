@@ -13,7 +13,7 @@ def login(username, password):
         "loy": False,
         "rep": {}
     }
-    resp = requests.post(url, json=payload)
+    resp = requests.post(url, json=payload, timeout=20)
     resp.raise_for_status()
     data = resp.json()
     token = data.get("tkn")
@@ -38,11 +38,11 @@ def get_players_in_squad(token, league_id):
 
     return data
 
-def get_budget(token, league_id):
+def get_budget(token, league_id, **request_options):
     """Gets the user's budget for a given league."""
 
     url = f"{BASE_URL}/leagues/{league_id}/me/budget"
-    data = get_json_with_token(url, token)
+    data = get_json_with_token(url, token, **request_options)
 
     data = data["b"]
 

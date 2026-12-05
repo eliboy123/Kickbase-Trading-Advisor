@@ -100,7 +100,7 @@ def check_if_data_reload_needed():
             return True
 
 
-def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, reload_data):
+def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, reload_data, *, workers=4):
     """Fetch player data and save to SQLite database if reload_data is needed"""
 
     if reload_data:
@@ -117,7 +117,7 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
                 # Market Value
                 mv_df = pd.DataFrame(get_player_market_value(token, competition_id, player_id, last_mv_values))
                 if not mv_df.empty:
-                    mv_df["date"] = pd.to_datetime(mv_df["date"])
+                    mv_df["date"] = pd.to_datetime(mv_df["date"]).astype("datetime64[us]")
                     mv_df = mv_df.sort_values("date")
 
                 # Special case for players with 500k market value and no change, manually add them
@@ -135,7 +135,7 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
                 else:
                     p_df = pd.DataFrame({"date": pd.to_datetime([])})
 
-                # Ensure date columns are in datetime64[us] format, see problem #6
+                # merge_asof requires the same datetime resolution on both inputs.
                 p_df["date"] = p_df["date"].astype("datetime64[us]")
 
                 # Merge DataFrames
@@ -157,7 +157,7 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
                 return merged_df
 
             # Use ThreadPoolExecutor to parallelize player fetching
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
                 comp_dfs = list(executor.map(process_player, players))
             
             comp_final_df = pd.concat(

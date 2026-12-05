@@ -14,12 +14,11 @@ def get_player_id(token, competition_id, name):
 
     return player_id
 
-def get_player_market_value(token, competition_id, player_id, last_mv_values):
+def get_player_market_value(token, competition_id, player_id, last_mv_values, *, timeframe=365, **request_options):
     """Get the market value history of a player."""
 
-    timeframe = 365  # amount of last values to retrieve, min 92, max 365
     url = f"{BASE_URL}/competitions/{competition_id}/players/{player_id}/marketvalue/{timeframe}"
-    data = get_json_with_token(url, token)
+    data = get_json_with_token(url, token, **request_options)
 
     # get last last_mv_values market values
     market_values = [(item['dt'], item['mv']) for item in data['it'][-last_mv_values:]]
@@ -72,18 +71,16 @@ def get_all_players(token, competition_id):
 
     return all_players  # Return the combined list at the end
 
+def get_player_performance_entries(token, competition_id, player_id, **request_options):
+    """Get raw match entries from the player's performance history."""
+    url = f"{BASE_URL}/competitions/{competition_id}/players/{player_id}/performance"
+    data = get_json_with_token(url, token, **request_options)
+    return [match for season in data["it"] for match in season["ph"]]
+
+
 def get_player_performance(token, competition_id, player_id, last_pfm_values, player_team):
     """Get the performance history of a player, including different metrics."""
-
-    url = f"{BASE_URL}/competitions/{competition_id}/players/{player_id}/performance"
-    data = get_json_with_token(url, token)
-
-    # Gather all performance entries
-    all_ph = [
-        m
-        for item in data["it"]
-        for m in item["ph"]
-    ]
+    all_ph = get_player_performance_entries(token, competition_id, player_id)
 
     # TODO: This makes problems rn, as one row of data will be added for each matchday
     # Since they are not on the same days this makes problems if we are on the day of a matchday
