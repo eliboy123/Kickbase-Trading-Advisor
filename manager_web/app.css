@@ -51,6 +51,8 @@ dialog { width: min(440px, calc(100% - 32px)); padding: 22px; background: var(--
 dialog::backdrop { background: #070e0ad9; }
 dialog input { display: block; width: 100%; padding: 8px; margin: 6px 0 16px; }
 #manual-cancel { background: var(--panel); color: inherit; }
+#interval-change { margin-bottom: 12px; }
+#interval-error { margin-top: 10px; }
 
 .roster { margin-top: 18px; }
 .roster h2 span { color: var(--accent); margin-left: .4em; font-weight: normal; }

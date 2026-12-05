@@ -1,6 +1,6 @@
 # Kickbase-Manager auf TrueNAS SCALE
 
-Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Liga-ID. Der erste Lauf startet sofort, danach läuft der Manager rund um die Uhr alle 10 Minuten. Der Container speichert Entscheidungen und laufende Gebote in SQLite unter `/data/manager.sqlite3`.
+Der Manager arbeitet für den konfigurierten Kickbase-Account und eine feste Liga-ID. Der erste Lauf startet sofort, danach läuft der Manager standardmäßig alle 45 Minuten. Der Container speichert Entscheidungen, laufende Gebote und das gewählte Intervall in SQLite unter `/data/manager.sqlite3`.
 
 ## Installation
 
@@ -48,6 +48,8 @@ Bei jedem zweiten automatischen Durchlauf entscheidet Gemini über Aufstellung, 
 Setze `KICK_UI_CONTROL_TOKEN` in der lokalen `.env` auf einen eigenen zufälligen Zugriffscode. Einen solchen Code erzeugt `openssl rand -hex 16`. Nach erneuter Bereitstellung erscheint **Durchlauf starten**. Gib den Zugriffscode im Dialog ein und bestätige den Start. Verwende die private Dashboard-Verbindung.
 
 Der manuelle Durchlauf verwendet den aktuellen Test- oder Live-Modus und entscheidet nach den Spielregeln. Der nächste automatische Termin und der Wechsel zwischen Gemini und Spielregeln bleiben davon unabhängig. Ein weiterer Start ist erst möglich, wenn kein Durchlauf aussteht oder läuft.
+
+Unter **Entscheidungen → Intervall ändern** kannst du mit demselben Zugriffscode eine ganze Minutenzahl von 1 bis 1.440 speichern. Bei einem neuen Intervall beginnt die Wartezeit ab dem Speichern. Ein laufender Zyklus endet regulär. Das Intervall bleibt nach einem Neustart für dieselbe Liga und denselben Account gespeichert.
 
 ## Gemini-Chat im Dashboard
 

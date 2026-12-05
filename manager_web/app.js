@@ -117,6 +117,15 @@ el("market-filter").addEventListener("input", renderMarket);
 let requestInProgress = false;
 let latestCycle = 0;
 let manualAfter = null;
+let intervalMinutes;
+let llmEnabled;
+
+function renderCadence(schedule) {
+  intervalMinutes = schedule.interval / 60;
+  const cadence = intervalMinutes === 1 ? "Jede Minute" : `Alle ${intervalMinutes} Minuten`;
+  set("cadence", `${cadence} · ${llmEnabled ? "abwechselnd Spielregeln und Gemini" : "Gemini-Schlüssel fehlt"}`);
+  showNotice("next-run", schedule.next_run_at ? `Nächster automatischer Lauf ${formatDate(schedule.next_run_at)}` : "");
+}
 
 function render(data) {
   const snapshot = data.snapshot;
@@ -144,8 +153,10 @@ function render(data) {
   set("squad", snapshot?.squad_count ?? "–");
   set("last", last ? formatTime(last.started) : "–");
   set("source", last ? sourceNames[last.source] : "");
-  const cadence = `Alle ${data.interval / 60} Minuten`;
-  set("cadence", `${cadence} · ${data.llm_enabled ? "abwechselnd Spielregeln und Gemini" : "Gemini-Schlüssel fehlt"}`);
+  llmEnabled = data.llm_enabled;
+  renderCadence(data);
+  el("interval-change").hidden = !data.manual_enabled;
+  [el("interval-minutes").min, el("interval-minutes").max] = data.interval_limits;
   const friday = snapshot?.friday;
   showNotice("friday-status", friday ? [
     `Stichtag ${formatDate(friday.checkpoint)}`, `${friday.lineup_slots}/11 Startplätze besetzbar`,
@@ -266,6 +277,52 @@ el("manual-form").addEventListener("submit", async (event) => {
     if (el("manual-status").textContent === "Der Zugriffscode stimmt nicht.") {
       el("manual-run").disabled = false;
     }
+  }
+});
+
+const intervalDialog = el("interval-dialog");
+const intervalForm = el("interval-form");
+const intervalField = el("interval-minutes");
+const intervalSave = el("interval-save");
+el("interval-change").addEventListener("click", () => {
+  intervalField.value = intervalMinutes;
+  showNotice("interval-status", "");
+  intervalDialog.showModal();
+});
+el("interval-cancel").addEventListener("click", () => intervalDialog.close());
+intervalDialog.addEventListener("cancel", (event) => {
+  if (intervalSave.disabled) event.preventDefault();
+});
+intervalDialog.addEventListener("close", () => {
+  intervalForm.reset();
+  showNotice("interval-error", "");
+});
+intervalForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const token = el("interval-token").value.trim();
+  if (!token || intervalSave.disabled) return;
+  intervalSave.disabled = el("interval-cancel").disabled = true;
+  showNotice("interval-error", "");
+  try {
+    const response = await fetch("/api/interval", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Kickbase-Control": token },
+      body: JSON.stringify({ minutes: intervalField.valueAsNumber }),
+    });
+    const payload = (response.headers.get("content-type") ?? "").includes("application/json")
+      ? await response.json() : {};
+    if (response.ok) {
+      renderCadence(payload);
+      intervalDialog.close();
+      showNotice("interval-status", "Intervall gespeichert.");
+    } else {
+      const error = response.status === 401 ? "Der Zugriffscode stimmt nicht." : "Die Änderung konnte nicht gespeichert werden.";
+      showNotice("interval-error", payload.error ?? error);
+    }
+  } catch {
+    showNotice("interval-error", "Der Server ist gerade nicht erreichbar.");
+  } finally {
+    intervalSave.disabled = el("interval-cancel").disabled = false;
   }
 });
 

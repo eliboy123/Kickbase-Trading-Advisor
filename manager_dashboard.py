@@ -23,7 +23,7 @@ FILES = {
 }
 
 
-def read_status(database, account, league, mode, interval, llm_enabled):
+def read_status(database, account, league, mode, llm_enabled):
     with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         cycles = [dict(row) for row in db.execute("""
@@ -43,14 +43,14 @@ def read_status(database, account, league, mode, interval, llm_enabled):
         if action["kind"] == "lineup":
             action["target"] = None
     return {
-        "league": league, "mode": mode, "interval": interval, "llm_enabled": llm_enabled,
+        "league": league, "mode": mode, "llm_enabled": llm_enabled,
         "cycles": cycles, "actions": actions,
         "snapshot": json.loads(snapshot["snapshot"]) if snapshot else None,
         "snapshot_at": snapshot["started"] if snapshot else None,
     }
 
 
-def start_dashboard(database, account, league, mode, interval, llm_key, schedule, control_token):
+def start_dashboard(database, account, league, mode, llm_key, schedule, control_token):
     chat_enabled = bool(llm_key and control_token)
     control_bytes = control_token.encode()
     chat_lock = Lock()
@@ -68,7 +68,7 @@ def start_dashboard(database, account, league, mode, interval, llm_key, schedule
 
         def do_POST(self):
             path = urlsplit(self.path).path
-            if path not in ("/api/run", "/api/chat"):
+            if path not in ("/api/run", "/api/chat", "/api/interval"):
                 self.send_error(404)
             elif not control_bytes or (path == "/api/chat" and not chat_enabled):
                 self.send_error(403)
@@ -78,6 +78,8 @@ def start_dashboard(database, account, league, mode, interval, llm_key, schedule
                 self.send_error(401)
             elif path == "/api/chat":
                 self.handle_chat()
+            elif path == "/api/interval":
+                self.handle_interval()
             else:
                 result = schedule.request()
                 if result == "busy":
@@ -86,6 +88,28 @@ def start_dashboard(database, account, league, mode, interval, llm_key, schedule
                     self.send_response(202)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+
+        def handle_interval(self):
+            if self.headers.get_content_type() != "application/json":
+                self.send_json(415, {"error": "Die Einstellung muss als JSON gesendet werden."})
+                return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= 256:
+                    raise ValueError
+                minutes = json.loads(self.rfile.read(size))["minutes"]
+            except (OSError, ValueError, TypeError, KeyError):
+                self.send_json(400, {"error": "Das Intervall konnte nicht gelesen werden."})
+                return
+            try:
+                schedule.update_interval(minutes)
+            except ValueError as error:
+                self.send_json(400, {"error": str(error)})
+                return
+            except sqlite3.Error:
+                self.send_json(503, {"error": "Das Intervall konnte gerade nicht gespeichert werden."})
+                return
+            self.send_json(200, schedule.status())
 
         def handle_chat(self):
             if self.headers.get_content_type() != "application/json":
@@ -115,7 +139,7 @@ def start_dashboard(database, account, league, mode, interval, llm_key, schedule
                 self.send_error(409)
                 return
             try:
-                status = read_status(database, account, league, mode, interval, bool(llm_key))
+                status = read_status(database, account, league, mode, bool(llm_key))
                 context = {
                     "league": status["league"],
                     "mode": status["mode"],
@@ -151,9 +175,10 @@ def start_dashboard(database, account, league, mode, interval, llm_key, schedule
         def do_GET(self):
             path = urlsplit(self.path).path
             if path == "/api/status":
-                status = read_status(database, account, league, mode, interval, bool(llm_key))
+                status = read_status(database, account, league, mode, bool(llm_key))
+                status.update(schedule.status())
                 status["manual_enabled"] = bool(control_token)
-                status["busy"] = schedule.busy()
+                status["interval_limits"] = [schedule.min_minutes, schedule.max_minutes]
                 status["chat_enabled"] = chat_enabled
                 self.send_json(200, status)
                 return

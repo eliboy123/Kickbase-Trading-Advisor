@@ -29,6 +29,20 @@
         </div>
       </form>
     </dialog>
+    <dialog id="interval-dialog" aria-labelledby="interval-title">
+      <form id="interval-form">
+        <h2 id="interval-title">Automatisches Intervall</h2>
+        <label for="interval-minutes">Minuten zwischen den Durchläufen</label>
+        <input id="interval-minutes" type="number" step="1" required>
+        <label for="interval-token">Zugriffscode</label>
+        <input id="interval-token" type="password" autocomplete="off" required>
+        <div class="controls">
+          <button id="interval-cancel" class="secondary-button" type="button">Abbrechen</button>
+          <button id="interval-save" type="submit">Speichern</button>
+        </div>
+        <p id="interval-error" role="status" hidden></p>
+      </form>
+    </dialog>
     <div id="error" role="status" hidden></div>
     <section class="metrics" aria-label="Ligaübersicht">
       <article><span>Freies Budget</span><strong id="budget">–</strong></article>
@@ -45,6 +59,9 @@
       <section class="panel">
         <h2>Entscheidungen</h2>
         <p id="cadence"></p>
+        <p id="next-run" hidden></p>
+        <button id="interval-change" class="secondary-button" type="button" hidden>Intervall ändern</button>
+        <p id="interval-status" role="status" hidden></p>
         <p id="friday-status" hidden></p>
         <ul id="transfer-plan" aria-label="Transferentscheidung des letzten Laufs" hidden></ul>
         <ol id="cycles"></ol>

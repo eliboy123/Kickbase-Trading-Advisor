@@ -1,6 +1,7 @@
-"""Run a Kickbase league account on a ten-minute schedule."""
+"""Run a Kickbase league account on a configurable schedule."""
 
 import argparse
+from contextlib import closing
 import csv
 from datetime import date, datetime, timedelta
 import fcntl
@@ -35,7 +36,8 @@ from manager_strategy import (
 )
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
-INTERVAL = 10 * 60
+DEFAULT_INTERVAL_MINUTES = 45
+LINEUP_HOLD_SECONDS = 10 * 60
 BERLIN = ZoneInfo("Europe/Berlin")
 PLAYING_TIME_REFRESH_BUDGET = 15
 PLAYING_TIME_RETRY_DELAY = 3600
@@ -99,8 +101,24 @@ def load_forecast(path):
 
 
 class RunSchedule:
-    def __init__(self, interval):
-        self.interval = interval
+    min_minutes = 1
+    max_minutes = 1440
+
+    def __init__(self, database, account, league):
+        self.database = database
+        self.account = account
+        self.league = league
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS schedule_settings (
+                    account TEXT NOT NULL, league TEXT NOT NULL, interval_minutes INTEGER NOT NULL,
+                    PRIMARY KEY (account, league)
+                )
+            """)
+            stored = db.execute("""
+                SELECT interval_minutes FROM schedule_settings WHERE account = ? AND league = ?
+            """, (account, league)).fetchone()
+        self.interval = (stored[0] if stored else DEFAULT_INTERVAL_MINUTES) * 60
         self.deadline = time.monotonic()
         self.condition = Condition()
         self.running = False
@@ -114,9 +132,29 @@ class RunSchedule:
             self.condition.notify()
             return "accepted"
 
-    def busy(self):
+    def status(self):
         with self.condition:
-            return self.pending or self.running
+            return {
+                "interval": self.interval,
+                "next_run_at": int(time.time() + max(0, self.deadline - time.monotonic())),
+                "busy": self.pending or self.running,
+            }
+
+    def update_interval(self, minutes):
+        if type(minutes) is not int or not self.min_minutes <= minutes <= self.max_minutes:
+            raise ValueError(f"Gib eine ganze Zahl zwischen {self.min_minutes} und {self.max_minutes} ein.")
+        with self.condition:
+            with closing(sqlite3.connect(self.database, timeout=3)) as db, db:
+                db.execute("""
+                    INSERT INTO schedule_settings (account, league, interval_minutes) VALUES (?, ?, ?)
+                    ON CONFLICT (account, league) DO UPDATE SET interval_minutes = excluded.interval_minutes
+                """, (self.account, self.league, minutes))
+            if self.interval == minutes * 60:
+                return
+            self.interval = minutes * 60
+            self.deadline = time.monotonic() + self.interval
+            self.condition.notify()
+            LOG.info("Automatisches Intervall auf %d Minuten geändert.", minutes)
 
     def wait(self):
         with self.condition:
@@ -128,13 +166,14 @@ class RunSchedule:
                 manual = self.pending and remaining > 0
                 if manual:
                     self.pending = False
+                else:
+                    self.deadline += self.interval
                 self.running = True
                 return manual
 
     def finish(self, manual):
         with self.condition:
             if not manual:
-                self.deadline += self.interval
                 now = time.monotonic()
                 while self.deadline <= now:
                     self.deadline += self.interval
@@ -528,7 +567,8 @@ class Manager:
                 if not unchanged:
                     key = json.dumps(lineup, sort_keys=True)
                     if ("lineup", key) not in keys:
-                        self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=INTERVAL), int(time.time()))
+                        self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=LINEUP_HOLD_SECONDS),
+                                     int(time.time()))
 
             if sale:
                 _, protect_now = friday_window(datetime.now(BERLIN))
@@ -597,11 +637,11 @@ def main():
         with sqlite3.connect(data / "manager.sqlite3") as db:
             manager = Manager(account, password, league, db, live == "live", data / "forecast.csv",
                               os.getenv("KICK_GEMINI_API_KEY"), competition_id)
-            schedule = RunSchedule(INTERVAL)
+            schedule = RunSchedule(data / "manager.sqlite3", manager.account_key, league)
             if not args.once:
-                start_dashboard(data / "manager.sqlite3", manager.account_key, league, live, INTERVAL,
+                start_dashboard(data / "manager.sqlite3", manager.account_key, league, live,
                                 manager.llm_key, schedule, os.getenv("KICK_UI_CONTROL_TOKEN", "").strip())
-            LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten", live, league, INTERVAL // 60)
+            LOG.info("Modus=%s, Liga=%s, Intervall=%d Minuten", live, league, schedule.status()["interval"] // 60)
             forecast_worker = None
             github_forecast = league == "17735581" and bool(os.getenv("KICK_GITHUB_TOKEN", "").strip())
             forecast_enabled = not args.once and os.getenv("KICK_ADVISOR_FORECAST", "1") == "1"
