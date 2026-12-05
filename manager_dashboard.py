@@ -35,7 +35,7 @@ def read_status(database, account, league, mode, llm_enabled):
               AND snapshot IS NOT NULL ORDER BY number DESC LIMIT 1
         """, (account, league)).fetchone()
         actions = [dict(row) for row in db.execute("""
-            SELECT at, kind, target, details, state, amount FROM actions
+            SELECT at, kind, target, details, state, amount, decision_source FROM actions
             WHERE account = ? AND league = ? ORDER BY rowid DESC LIMIT 30
         """, (account, league))]
     for action in actions:

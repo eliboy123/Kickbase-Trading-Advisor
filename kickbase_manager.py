@@ -213,9 +213,12 @@ class Manager:
             CREATE TABLE IF NOT EXISTS actions (
                 at INTEGER NOT NULL, account TEXT NOT NULL, league TEXT NOT NULL,
                 kind TEXT NOT NULL, target TEXT NOT NULL, details TEXT NOT NULL,
-                state TEXT NOT NULL, amount INTEGER NOT NULL, until_at INTEGER NOT NULL
+                state TEXT NOT NULL, amount INTEGER NOT NULL, until_at INTEGER NOT NULL,
+                decision_source TEXT
             )
         """)
+        if "decision_source" not in {row[1] for row in self.db.execute("PRAGMA table_info(actions)")}:
+            self.db.execute("ALTER TABLE actions ADD COLUMN decision_source TEXT")
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS cycles (
                 account TEXT NOT NULL, league TEXT NOT NULL, number INTEGER NOT NULL,
@@ -301,10 +304,10 @@ class Manager:
         sale_index = 0 if sales else -1
         fallback = (sale_index, 0 if formations[sale_index] else -1, fallback_bids)
         if not use_gemini:
-            return fallback
+            return (*fallback, "rules")
         if not sales and not bids and len(formations[-1]) <= 1:
             self.record_cycle(number, source="rules", reason="Keine Auswahl zwischen mehreren Spielaktionen.")
-            return fallback
+            return (*fallback, "rules")
 
         source = "fallback"
         explanation = "Gemini-Schlüssel fehlt."
@@ -339,13 +342,13 @@ class Manager:
                 self.record_cycle(number, source="gemini", reason=explanation)
                 LOG.info("Gemini-Entscheidung: %d Gebote, %d Direktverkäufe, Aufstellung %s",
                          len(bid_indices), int(sale_index >= 0), "gewählt" if formation >= 0 else "offen")
-                return sale_index, formation, [bids[index] for index in bid_indices]
+                return sale_index, formation, [bids[index] for index in bid_indices], "gemini"
             except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as error:
                 # The provider URL, key, and raw response are never passed to logs or the UI.
                 explanation = str(error) if str(error).startswith("Gemini HTTP ") else "Gemini nicht verfügbar oder Antwort ungültig."
         self.record_cycle(number, source=source, reason=explanation)
         LOG.info("Regelbasierter Ersatzlauf: %s", explanation)
-        return fallback
+        return (*fallback, source)
 
     def connect(self):
         token = login(self.account, self.password)
@@ -362,12 +365,14 @@ class Manager:
               AND state IN ('attempted', 'sent')
         """, (self.account_key, self.league, now)).fetchall()
 
-    def execute(self, action, now):
+    def execute(self, action, now, *, decision_source="rules"):
         state = "attempted" if self.live else "simulated"
         cursor = self.db.execute("""
-            INSERT INTO actions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO actions (
+                at, account, league, kind, target, details, state, amount, until_at, decision_source
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (now, self.account_key, self.league, action.kind, action.key,
-              json.dumps(action.body), state, action.amount, now + action.hold_seconds))
+              json.dumps(action.body), state, action.amount, now + action.hold_seconds, decision_source))
         self.db.commit()
         LOG.info("%s %s %s %s", state, action.kind, action.key, action.body)
         if not self.live:
@@ -395,7 +400,7 @@ class Manager:
                     "DELETE FROM overview_cache WHERE scope = ? AND resource = ?",
                     (self.overview.scope, f"offers:{action.key}"),
                 )
-        LOG.info("sent %s %s", action.kind, action.key)
+        LOG.info("sent %s %s (Entscheidung: %s)", action.kind, action.key, decision_source)
 
     def cycle(self, manual=False):
         now = int(time.time())
@@ -598,7 +603,7 @@ class Manager:
             formations[index] = lineup_options(available_players, playing_time, points, matchups)
         if protected:
             formations = {index: options[:1] for index, options in formations.items()}
-        sale_index, formation_index, bids = self.decide(
+        sale_index, formation_index, bids, decision_source = self.decide(
             number, now, use_gemini, formations, sale_choices, model_bids, finance, fallback_bids, names, playing_time
         )
         sale = sale_choices[sale_index] if sale_index >= 0 else None
@@ -614,14 +619,16 @@ class Manager:
                          "lineup_slots": lineup_slots(selectable), "budget_after_bids": projected_balance,
                          "bids_unconfirmed": unknown_commitments},
             "transfer_plan": [
-                {"kind": plan.action.kind, "player": names[plan.action.key], "reason": plan.reason, **plan.metrics}
+                {"kind": plan.action.kind, "player": names[plan.action.key], "reason": plan.reason,
+                 "decision_source": decision_source, **plan.metrics}
                 for plan in [*([sale] if sale else []), *bids]
             ] + [
                 {**bid.metrics, "kind": "raise_bid", "player": names[bid.action.key], "old_price": withdraw.amount,
+                 "decision_source": "rules",
                  "reason": "Bisheriges Gebot liegt unter dem aktuellen Marktwert"}
                 for withdraw, bid in replacements
             ] + [
-                {"kind": "withdraw_bid", "player": names[action.key], "price": action.amount,
+                {"kind": "withdraw_bid", "player": names[action.key], "price": action.amount, "decision_source": "rules",
                  "reason": "Gebundenes Budget für den Spieltag freimachen"}
                 for action in cancellations
             ],
@@ -647,13 +654,13 @@ class Manager:
                     key = json.dumps(lineup, sort_keys=True)
                     if ("lineup", key) not in keys:
                         self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=LINEUP_HOLD_SECONDS),
-                                     int(time.time()))
+                                     int(time.time()), decision_source=decision_source)
 
             if sale:
                 protect_now = checkpoint is None or checkpoint - time.time() <= RECOVERY_WINDOW_SECONDS
                 if not protect_now or lineup_slots(remaining_squad) == lineup_slots(selectable):
                     LOG.info("Transferauswahl %s %s: %s", sale.action.kind, sale.action.key, sale.reason)
-                    self.execute(sale.action, int(time.time()))
+                    self.execute(sale.action, int(time.time()), decision_source=decision_source)
             if recovering:
                 # Cash from a sale is usable only after Kickbase reports a higher balance.
                 recovery_squad = [p for p in squad if not sale or str(p["i"]) != sale.action.key]
@@ -672,6 +679,7 @@ class Manager:
                     self.execute(extra_sale.action, int(time.time()))
                     snapshot["transfer_plan"].append({
                         "kind": "sell", "player": names[extra_sale.action.key], "reason": extra_sale.reason,
+                        "decision_source": "rules",
                         **extra_sale.metrics,
                     })
                     recovery_squad = [p for p in recovery_squad if str(p["i"]) != extra_sale.action.key]
@@ -708,7 +716,7 @@ class Manager:
                 LOG.info("Transferauswahl Gebot %s: %s", bid.action.key, bid.reason)
                 if self.live:
                     locked_funds += bid.action.amount
-                self.execute(bid.action, write_time)
+                self.execute(bid.action, write_time, decision_source=decision_source)
             if not bids and not sale and not replacements and not cancellations:
                 LOG.info("Keine Transfers: %s",
                          "offene Gebote nicht vollständig bestätigt" if unknown_commitments

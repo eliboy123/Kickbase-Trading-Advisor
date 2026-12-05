@@ -8,6 +8,7 @@ const sourceNames = {
   rules: "Spielregeln", manual: "Manuell · Spielregeln", gemini: "Von Gemini entschieden", fallback: "Spielregeln · Ersatzlauf",
   gemini_pending: "Gemini läuft", scheduled: "Gemini vorgesehen"
 };
+const decisionNames = { gemini: "Gemini", rules: "Spielregeln", fallback: "Spielregeln · Ersatzlauf" };
 const actionNames = {
   lineup: "Aufstellung", bid: "Gebot", raise_bid: "Gebot erhöhen", withdraw_bid: "Gebot zurückziehen",
   sell: "Sofortverkauf", list: "Einstellen", accept: "Angebot annehmen"
@@ -180,7 +181,8 @@ function render(data) {
     const change = Number.isFinite(plan.forecast_change) ? `MW-Trend ${money(plan.forecast_change)}` : "";
     const price = Number.isFinite(plan.price) ? money(plan.price) : "";
     const overpay = Number.isFinite(plan.overpay_pct) ? `+${premiumFormat.format(plan.overpay_pct)} %` : "";
-    detail.textContent = [plan.reason, priorities[plan.priority], score, price, overpay, change].filter(Boolean).join(" · ");
+    detail.textContent = [decisionNames[plan.decision_source], plan.reason, priorities[plan.priority], score, price,
+      overpay, change].filter(Boolean).join(" · ");
     row.append(title, detail);
     return row;
   }));
@@ -231,7 +233,7 @@ function render(data) {
     for (const value of [
       formatDate(action.at), actionNames[action.kind],
       action.kind === "lineup" ? action.details?.type : playerName(action.target),
-      action.amount ? euros.format(action.amount) : "–", states[action.state]
+      action.amount ? euros.format(action.amount) : "–", decisionNames[action.decision_source], states[action.state]
     ]) {
       row.insertCell().textContent = value ?? "–";
     }
@@ -240,7 +242,7 @@ function render(data) {
   if (!rows.length) {
     const row = document.createElement("tr");
     const cell = row.insertCell();
-    cell.colSpan = 5;
+    cell.colSpan = 6;
     cell.textContent = "Noch keine Spielaktionen protokolliert.";
     rows.push(row);
   }

@@ -41,6 +41,8 @@ Hinterlege einen Schlüssel eines Gemini-API-Projekts ohne aktivierte Abrechnung
 
 Bei jedem zweiten automatischen Durchlauf entscheidet Gemini über Aufstellung, Gebote und Direktverkauf, wenn eine Auswahl ansteht. Der Manager erstellt die zulässigen Optionen, prüft die ausgewählten Gebote gegen das gemeinsame Budget und führt die Auswahl im Live-Modus in Kickbase aus. Erhöhungen bestehender Gebote unter Marktwert laufen weiterhin nach den Preisregeln. Bei fehlendem Schlüssel, Limit, Zeitüberschreitung oder ungültiger Antwort übernimmt der regelbasierte Durchlauf. Der Takt zählt im SQLite-Journal über Neustarts hinweg für dieselbe Liga und denselben Account.
 
+Im Dashboard zeigt **Spielaktionen → Entschieden von** die Quelle für jeden neuen Schreibaufruf. **Bestätigt** bedeutet, dass Kickbase die Aktion angenommen hat. Bei Geboten ist der Zuschlag erst in der Transferhistorie sichtbar. Frühere Journaleinträge haben eine leere Quellenangabe.
+
 [Gemini API-Preise und Free Tier](https://ai.google.dev/gemini-api/docs/pricing) · [API-Schlüssel verwalten](https://aistudio.google.com/apikey)
 
 ### Durchlauf per Knopf
