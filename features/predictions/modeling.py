@@ -2,7 +2,14 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.ensemble import RandomForestRegressor
 import numpy as np
 
-def train_model(X_train, y_train):
+MODEL_FEATURES = [
+    "p", "mv", "days_to_next", "mv_change_1d", "mv_trend_1d",
+    "mv_change_3d", "mv_vol_3d", "mv_trend_7d", "market_divergence",
+]
+MODEL_TARGET = "mv_target_clipped"
+
+
+def train_model(X_train, y_train, *, jobs=-1):
     """Train a RandomForestRegressor model, parameters optimized via grid search"""
 
     model = RandomForestRegressor(
@@ -11,7 +18,7 @@ def train_model(X_train, y_train):
         min_samples_split=5,
         min_samples_leaf=2,
         max_features="sqrt",
-        n_jobs=-1
+        n_jobs=jobs
     )
 
     model.fit(X_train, y_train)

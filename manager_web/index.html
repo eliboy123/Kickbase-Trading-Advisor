@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kickbase Manager</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div><p id="league"></p><h1>Kickbase Manager</h1></div>
+      <div class="controls">
+        <p class="badge" id="mode" role="status">Verbindung wird aufgebaut</p>
+        <button id="manual-run" type="button" disabled hidden>Durchlauf starten</button>
+      </div>
+    </header>
+    <p id="manual-status" role="status" hidden></p>
+    <dialog id="manual-dialog">
+      <form id="manual-form">
+        <h2>Durchlauf jetzt starten?</h2>
+        <p id="manual-confirmation"></p>
+        <label for="control-token">Zugriffscode</label>
+        <input id="control-token" type="password" autocomplete="off" required>
+        <div class="controls">
+          <button id="manual-cancel" type="button">Abbrechen</button>
+          <button type="submit">Jetzt starten</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="interval-dialog" aria-labelledby="interval-title">
+      <form id="interval-form">
+        <h2 id="interval-title">Automatisches Intervall</h2>
+        <label for="interval-minutes">Minuten zwischen den Durchläufen</label>
+        <input id="interval-minutes" type="number" step="1" required>
+        <label for="interval-token">Zugriffscode</label>
+        <input id="interval-token" type="password" autocomplete="off" required>
+        <div class="controls">
+          <button id="interval-cancel" class="secondary-button" type="button">Abbrechen</button>
+          <button id="interval-save" type="submit">Speichern</button>
+        </div>
+        <p id="interval-error" role="status" hidden></p>
+      </form>
+    </dialog>
+    <div id="error" role="status" hidden></div>
+    <section class="metrics" aria-label="Ligaübersicht">
+      <article><span>Gebotsbudget</span><strong id="budget">–</strong></article>
+      <article><span>Transfermarkt</span><strong id="market">–</strong></article>
+      <article><span>Kader</span><strong id="squad">–</strong></article>
+      <article><span>Letzter Durchlauf</span><strong id="last">–</strong><small id="source"></small></article>
+    </section>
+    <div class="columns">
+      <section class="panel">
+        <h2>Geplante Aufstellung <span id="shape"></span></h2>
+        <div id="pitch"></div>
+        <p id="snapshot"></p>
+      </section>
+      <section class="panel">
+        <h2>Entscheidungen</h2>
+        <p id="cadence"></p>
+        <p id="next-run" hidden></p>
+        <button id="interval-change" class="secondary-button" type="button" hidden>Intervall ändern</button>
+        <p id="interval-status" role="status" hidden></p>
+        <p id="matchday-status" hidden></p>
+        <ul id="transfer-plan" aria-label="Transferentscheidung des letzten Laufs" hidden></ul>
+        <ol id="cycles"></ol>
+      </section>
+    </div>
+    <section class="panel activity" aria-labelledby="gemini-title">
+      <h2 id="gemini-title">Gemini-Chat</h2>
+      <p id="chat-availability" role="status">Chat-Verfügbarkeit wird geprüft.</p>
+      <form id="chat-form" hidden>
+        <p>Frage Gemini zum Kader, zu Transfers oder zu einer Entscheidung. Deine Fragen und der letzte gespeicherte Ligastand werden an Gemini gesendet.</p>
+        <ol id="chat-messages" role="log" aria-label="Gespräch mit Gemini" aria-live="polite"></ol>
+        <label for="chat-token">Dashboard-Zugriffscode</label>
+        <input id="chat-token" type="password" autocomplete="off" required>
+        <label for="chat-question">Deine Nachricht</label>
+        <textarea id="chat-question" rows="3" maxlength="1200" required placeholder="Warum hat der Manager im letzten Lauf keinen Spieler verkauft?"></textarea>
+        <div class="controls">
+          <button id="chat-send" type="submit">Senden</button>
+          <button id="chat-reset" class="secondary-button" type="button" disabled>Chat leeren</button>
+        </div>
+        <p id="chat-status" role="status" hidden></p>
+      </form>
+    </section>
+    <div class="columns roster">
+      <section class="panel">
+        <h2>Aktuelle Startelf <span id="starter-count"></span></h2>
+        <div class="scroll"><table>
+          <thead><tr><th>Spieler</th><th>Pos.</th><th>Ø Punkte · letzte 5</th></tr></thead>
+          <tbody id="starters"></tbody>
+        </table></div>
+      </section>
+      <section class="panel">
+        <h2>Bank <span id="bench-count"></span></h2>
+        <div class="scroll"><table>
+          <thead><tr><th>Spieler</th><th>Pos.</th><th>Ø Punkte · letzte 5</th></tr></thead>
+          <tbody id="bench"></tbody>
+        </table></div>
+      </section>
+    </div>
+    <section class="panel activity" aria-labelledby="market-heading">
+      <div class="section-heading">
+        <h2 id="market-heading">Aktueller Transfermarkt</h2>
+        <input id="market-filter" type="search" aria-label="Spieler auf dem Transfermarkt suchen" placeholder="Spieler suchen">
+      </div>
+      <div class="scroll table-limit"><table>
+        <thead><tr><th>Spieler</th><th>Marktwert</th><th>Angebotspreis</th><th>MW morgen</th><th>Änderung</th><th>Prognose</th><th>Punkte / 100</th><th>Trading / 100</th><th>Nächste Gegner</th></tr></thead>
+        <tbody id="market-inventory"></tbody>
+      </table></div>
+    </section>
+    <section class="panel activity">
+      <h2>Eigene Gebote</h2>
+      <p id="bid-coverage" hidden></p>
+      <div class="scroll"><table>
+        <thead><tr><th>Spieler</th><th>Betrag</th><th>Läuft ab</th><th>Status</th></tr></thead>
+        <tbody id="open-bids"></tbody>
+      </table></div>
+    </section>
+    <section class="panel activity">
+      <h2>Kauf- und Verkaufshistorie</h2>
+      <p id="history-status" hidden></p>
+      <div class="scroll table-limit"><table>
+        <thead><tr><th>Datum</th><th>Spieler</th><th>Transfer</th><th>Preis</th></tr></thead>
+        <tbody id="trades"></tbody>
+      </table></div>
+    </section>
+    <section class="panel activity">
+      <h2>Spielaktionen</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>Zeit</th><th>Aktion</th><th>Spieler / Formation</th><th>Betrag</th><th>Status</th></tr></thead>
+        <tbody id="actions"></tbody>
+      </table></div>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,6 +1,6 @@
 from features.predictions.predictions import live_data_predictions, join_current_market, join_current_squad, estimate_start_11_from_minutes, calculate_kickbase_points, full_market_inventory, personal_transfer_inventory
 from features.predictions.preprocessing import preprocess_player_data, split_data
-from features.predictions.modeling import train_model, evaluate_model
+from features.predictions.modeling import train_model, evaluate_model, MODEL_FEATURES, MODEL_TARGET
 from kickbase_api.league import get_league_id
 from kickbase_api.user import login
 from features.notifier import send_mail
@@ -32,16 +32,8 @@ load_dotenv()
 last_mv_values = 365    # in days, max 365
 last_pfm_values = 50    # in matchdays, max idk
 
-# which features to use for training and prediction
-features = [
-    "p", "mv", "days_to_next", 
-    "mv_change_1d", "mv_trend_1d", 
-    "mv_change_3d", "mv_vol_3d",
-    "mv_trend_7d", "market_divergence"
-]
-
-# what column to learn and predict on
-target = "mv_target_clipped"
+features = MODEL_FEATURES
+target = MODEL_TARGET
 
 # Set dot as thousands separator for better readability
 pd.options.display.float_format = lambda x: '{:,.0f}'.format(x).replace(',', '.')
@@ -95,6 +87,17 @@ print(f"\nModel evaluation:\nSigns correct: {signs_percent:.2f}%\nRMSE: {rmse:.2
 
 # Make live data predictions
 live_predictions_df = live_data_predictions(today_df, model, features)
+
+# Optional handoff to the manager. Replace atomically so a reader sees a complete file.
+if forecast_path := os.getenv("KICK_FORECAST_FILE"):
+    from pathlib import Path
+
+    destination = Path(forecast_path)
+    temporary = destination.with_suffix(".tmp")
+    live_predictions_df[["player_id", "date", "predicted_mv_target"]].to_csv(
+        temporary, index=False
+    )
+    temporary.replace(destination)
 
 # Recent playing-time heuristic, not the official starting-XI probability.
 start_estimates = estimate_start_11_from_minutes(player_df)
