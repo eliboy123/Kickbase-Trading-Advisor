@@ -157,11 +157,13 @@ function render(data) {
   renderCadence(data);
   el("interval-change").hidden = !data.manual_enabled;
   [el("interval-minutes").min, el("interval-minutes").max] = data.interval_limits;
-  const friday = snapshot?.friday;
-  showNotice("friday-status", friday ? [
-    `Stichtag ${formatDate(friday.checkpoint)}`, `${friday.lineup_slots}/11 Startplätze besetzbar`,
-    friday.bids_unconfirmed ? "Offene Gebote werden geprüft" : `${money(friday.budget_after_bids)} nach offenen Geboten`
-  ].join(" · ") : "");
+  const matchday = snapshot?.matchday ?? snapshot?.friday;
+  showNotice("matchday-status", matchday ? [
+    matchday.checkpoint ? `Spieltag ${formatDate(matchday.checkpoint)}` : "Spieltagstermin noch offen",
+    `${matchday.lineup_slots}/11 Startplätze besetzbar`,
+    matchday.bids_unconfirmed ? "Offene Gebote werden geprüft" : `${money(matchday.budget_after_bids)} nach offenen Geboten`,
+    Number.isFinite(matchday.active_credit) ? `${money(matchday.active_credit)} Trading-Kreditlinie` : ""
+  ].filter(Boolean).join(" · ") : "");
   el("chat-form").hidden = !data.chat_enabled;
   showNotice("chat-availability", data.chat_enabled ? "" : "Der Chat braucht einen Gemini-Schlüssel und einen Dashboard-Zugriffscode.");
 

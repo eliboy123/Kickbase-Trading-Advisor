@@ -46,6 +46,9 @@ def choose(api_key, context):
             "wähle den sinnvollsten Direktverkauf, sonst -1. Wähle die Formation aus den Optionen "
             "dieses Verkaufs, beziehungsweise aus formations_without_sale, oder -1 wenn dort keine Elf möglich ist. "
             "Wähle passende Gebote, deren Beträge zusammen bid_budget nicht überschreiten. "
+            "Gebote mit requires_cash müssen zusammen in cash_bid_budget passen. "
+            "Nutze die Trading-Kreditlinie für gute Marktwert-Chancen und akzeptiere dort einen "
+            "negativen Zwischenstand. In der Spieltagsvorbereitung hat der Schuldenabbau Vorrang. "
             "Besetze fehlende Startplätze zuerst. Nutze anschließend gute Punkteverstärkungen und Trades "
             "mit positiver Marge. Vermeide konkurrierende Käufe für denselben Bedarf oder Gebote ohne echten Nutzen. "
             "Eine Liste ohne Gebote ist bei konkretem sportlichem oder finanziellem Grund zulässig. "
@@ -84,7 +87,8 @@ def choose(api_key, context):
         raise ValueError("Gemini hat eine ungültige Aktion gewählt")
     chosen_bids = [candidates[index] for index in bids]
     if (len({item["player_id"] for item in chosen_bids}) != len(chosen_bids)
-            or sum(item["price"] for item in chosen_bids) > context["bid_budget"]):
+            or sum(item["price"] for item in chosen_bids) > context["bid_budget"]
+            or sum(item["price"] for item in chosen_bids if item["requires_cash"]) > context["cash_bid_budget"]):
         raise ValueError("Gemini hat das Gebotsbudget oder die Gebotsanzahl pro Spieler überschritten")
     if (any(item["fills_lineup_slot"] for item in candidates)
             and not any(item["fills_lineup_slot"] for item in chosen_bids)):

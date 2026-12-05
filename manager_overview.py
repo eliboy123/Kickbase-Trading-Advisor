@@ -1,6 +1,6 @@
 """Read-only Kickbase data displayed by the manager dashboard."""
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import json
 import re
 from statistics import median
@@ -15,6 +15,28 @@ from kickbase_api.player import get_player_market_value
 READ_ERRORS = (requests.RequestException, KeyError, TypeError, ValueError, OverflowError)
 OFFER_FIELDS = ("ofs", "offers")
 OPENLIGA = "https://api.openligadb.de"
+
+
+def next_matchday_start(matches, now):
+    """Use the first kickoff of each round, including already-played fixtures."""
+    starts = {}
+    for round_id, timestamp in matches:
+        try:
+            kickoff = datetime.fromisoformat(timestamp)
+            if kickoff.tzinfo is None:
+                kickoff = kickoff.replace(tzinfo=timezone.utc)
+            epoch = int(kickoff.timestamp())
+            if round_id is not None:
+                starts[round_id] = min(epoch, starts.get(round_id, epoch))
+        except (OverflowError, OSError, TypeError, ValueError):
+            continue
+    return min((start for start in starts.values() if start >= now - 900), default=None)
+
+
+def openliga(resource, season):
+    response = requests.get(f"{OPENLIGA}/{resource}/bl1/{season}", timeout=3, allow_redirects=False)
+    response.raise_for_status()
+    return response.json()
 
 
 def club_name(value):
@@ -216,19 +238,40 @@ class Overview:
         self.db.commit()
         return forecasts
 
+    def kickoff(self, token, today, now):
+        deadline = time.monotonic() + 8
+        data, _ = self.cached(
+            f"matchdays:{self.competition}", 1800,
+            lambda: get_json_with_token(f"{BASE_URL}/competitions/{self.competition}/matchdays", token,
+                                        retry_rate_limits=False, timeout=3)["it"],
+            now, deadline,
+        )
+        kickoff = next_matchday_start(
+            ((match.get("day", group.get("day")), match.get("dt"))
+             for group in data or [] if isinstance(group, dict)
+             for match in group.get("it") or [] if isinstance(match, dict)), now,
+        )
+        if kickoff is None and self.competition == 1:
+            season = today.year if today.month >= 7 else today.year - 1
+            fixtures, _ = self.cached(f"fixtures:{season}", 1800, lambda: openliga("getmatchdata", season),
+                                      now, deadline)
+            kickoff = next_matchday_start(
+                ((match.get("group", {}).get("groupOrderID"), match.get("matchDateTimeUTC"))
+                 for match in fixtures or [] if isinstance(match, dict) and isinstance(match.get("group"), dict)), now,
+            )
+        self.db.commit()
+        return kickoff
+
     def matchups(self, token, market, today, now):
         if self.competition != 1 or not market:
             return {}
         season = today.year if today.month >= 7 else today.year - 1
         deadline = time.monotonic() + 10
 
-        def public(resource):
-            response = requests.get(f"{OPENLIGA}/{resource}/bl1/{season}", timeout=3, allow_redirects=False)
-            response.raise_for_status()
-            return response.json()
-
-        table, _ = self.cached(f"standings:{season}", 21600, lambda: public("getbltable"), now, deadline, stale=True)
-        matches, _ = self.cached(f"fixtures:{season}", 21600, lambda: public("getmatchdata"), now, deadline, stale=True)
+        table, _ = self.cached(f"standings:{season}", 21600, lambda: openliga("getbltable", season),
+                               now, deadline, stale=True)
+        matches, _ = self.cached(f"fixtures:{season}", 1800, lambda: openliga("getmatchdata", season),
+                                 now, deadline, stale=True)
         fixtures = upcoming_matchups(table, matches, now)
         if not fixtures:
             self.db.commit()

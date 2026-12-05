@@ -1,7 +1,6 @@
 """Rank points and market-value transfers for the Kickbase manager."""
 
 from dataclasses import dataclass
-from datetime import timedelta
 from statistics import median
 from urllib.parse import quote
 
@@ -10,6 +9,7 @@ FORMATIONS = ((3, 4, 3), (3, 5, 2), (4, 3, 3), (4, 4, 2), (4, 5, 1),
 POINTS_WEIGHTS = {"recent_form": 45, "matchups": 25, "playing_time": 20, "squad_upgrade": 10}
 TRADE_WEIGHTS = {"relative_profit": 65, "absolute_profit": 35}
 BID_SETTLEMENT_BUFFER = 45 * 60
+RECOVERY_WINDOW_SECONDS = 24 * 60 * 60
 
 
 @dataclass(frozen=True)
@@ -33,15 +33,20 @@ def clamp(value):
     return min(1, max(0, value))
 
 
-def lineup_options(squad, playing_time=None, form=None):
+def lineup_options(squad, playing_time=None, form=None, matchups=None):
     playing_time = playing_time or {}
     form = form or {}
+    matchups = matchups or {}
 
     def weighted_points(player):
         pid = str(player["i"])
         percentage, _ = playing_time.get(pid, (None, 0))
         average, _ = form.get(pid, (player.get("ap") or 0, 0))
-        return average if percentage is None else average * percentage / 100
+        expected = average if percentage is None else average * percentage / 100
+        fixtures = matchups.get(pid)
+        if fixtures:
+            expected += abs(expected) * .2 * (fixtures[0]["ease"] - .5)
+        return expected
 
     by_position = {position: [] for position in range(1, 5)}
     for player in squad:
@@ -64,17 +69,18 @@ def lineup_options(squad, playing_time=None, form=None):
     ]
 
 
-def friday_window(now):
-    """Return the Friday checkpoint and whether it is within the protection window."""
-    friday = now.date() + timedelta(days=(4 - now.weekday()) % 7)
-    if now.weekday() == 5:
-        friday = now.date() - timedelta(days=1)
-    checkpoint = now.replace(year=friday.year, month=friday.month, day=friday.day,
-                             hour=15, minute=30, second=0, microsecond=0)
-    protected = checkpoint - timedelta(days=1) <= now < checkpoint + timedelta(days=1)
-    if now >= checkpoint + timedelta(days=1):
-        checkpoint += timedelta(days=7)
-    return checkpoint, protected
+def squad_value(squad):
+    return sum(player["mv"] for player in squad if type(player.get("mv")) is int and player["mv"] > 0)
+
+
+def trading_credit_limit(value):
+    return value * 33 // 100
+
+
+def trading_credit(value, kickoff, now):
+    if kickoff is None or kickoff - now <= RECOVERY_WINDOW_SECONDS:
+        return 0
+    return trading_credit_limit(value)
 
 
 def lineup_slots(squad):
@@ -122,7 +128,8 @@ def overpay_percentage(amount, value):
 
 
 def bid_options(market, selectable, form, playing_time, forecasts, matchups, rolls, available,
-                seconds_to_checkpoint=None):
+                seconds_to_checkpoint=None, *, cash=None, credit_until=None):
+    cash = available if cash is None else min(available, cash)
     options = lineup_options(selectable, playing_time, form)
     slots = lineup_slots(selectable)
     bids = []
@@ -153,11 +160,12 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
         top = (points_score is not None and points >= 75 and games >= 3 and recent >= 130
                and len(fixtures) >= 2 and all(match["ease"] >= .65 for match in fixtures))
         sport_priority = "top" if top else "high"
-        sport_price = bid_price(value, ask, rolls[pid], sport_priority, available) if points_score is not None else None
+        sport_price = bid_price(value, ask, rolls[pid], sport_priority, cash) if points_score is not None else None
         trade, trade_price = None, None
         if source == "advisor" and forecast is not None and forecast > 0:
             expected_value = value + forecast
-            limit = min(available, int(expected_value - 50_000), int(expected_value * 100 // 102))
+            trade_budget = cash if credit_until is not None and player["exs"] > credit_until else available
+            limit = min(trade_budget, int(expected_value - 50_000), int(expected_value * 100 // 102))
             trade_price = bid_price(value, ask, rolls[pid], "mid", limit)
             if trade_price is not None:
                 margin = expected_value - trade_price
@@ -174,6 +182,7 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
                   f"Marktwert-Trade mit {margin:+,} € prognostiziertem Abstand zum Gebot".replace(",", "."))
         metrics = {
             "score": score, "purchase_type": kind, "priority": priority, "points_score": points, "trade_score": trade,
+            "requires_cash": kind != "trade" or credit_until is not None and player["exs"] > credit_until,
             "overpay_pct": overpay_percentage(amount, value),
             "fills_lineup_slot": adds_slot, "fixtures": fixtures, "position": player["pos"],
             "expires_in": player["exs"],
@@ -196,9 +205,9 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
     ), reverse=True)
 
 
-def sales_options(squad, selectable, playing_time, form, forecasts, protected, debt):
+def sales_options(squad, selectable, playing_time, form, forecasts, protected, debt, matchups=None):
     slots = lineup_slots(selectable)
-    projected_elf = lineup_options(selectable, playing_time, form)
+    projected_elf = lineup_options(selectable, playing_time, form, matchups)
     protected_ids = set(projected_elf[0][0]["players"]) if projected_elf else set()
     sales = []
     for player in squad:
@@ -221,6 +230,8 @@ def sales_options(squad, selectable, playing_time, form, forecasts, protected, d
                    "market_value": value, "lineup_player": pid in protected_ids}
         sales.append(Transfer(action, metrics, reason))
     return sorted(sales, key=lambda sale: (
+        not sale.metrics["lineup_player"] if debt else False,
+        sale.action.amount >= debt if debt else False,
         sale.metrics["injured"],
         not sale.metrics["lineup_player"], -(sale.metrics["forecast_change"] or 0) / sale.metrics["market_value"],
         sale.action.amount), reverse=True)

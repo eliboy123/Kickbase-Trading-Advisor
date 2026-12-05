@@ -32,12 +32,14 @@ from manager_github_forecast import load_state
 from manager_overview import Overview, actual_selection, player_name
 from manager_strategy import (
     Action, BID_SETTLEMENT_BUFFER, POINTS_WEIGHTS, TRADE_WEIGHTS, Transfer, bid_options,
-    friday_window, lineup_options, lineup_slots, market_candidates, overpay_percentage, sales_options,
+    RECOVERY_WINDOW_SECONDS, lineup_options, lineup_slots, market_candidates, overpay_percentage,
+    sales_options, squad_value, trading_credit, trading_credit_limit,
 )
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
 
 DEFAULT_INTERVAL_MINUTES = 45
 LINEUP_HOLD_SECONDS = 10 * 60
+MATCHDAY_CHECK_LEAD_SECONDS = 20 * 60
 BERLIN = ZoneInfo("Europe/Berlin")
 PLAYING_TIME_REFRESH_BUDGET = 15
 PLAYING_TIME_RETRY_DELAY = 3600
@@ -120,6 +122,7 @@ class RunSchedule:
             """, (account, league)).fetchone()
         self.interval = (stored[0] if stored else DEFAULT_INTERVAL_MINUTES) * 60
         self.deadline = time.monotonic()
+        self.matchday_check = None
         self.condition = Condition()
         self.running = False
         self.pending = False
@@ -134,9 +137,10 @@ class RunSchedule:
 
     def status(self):
         with self.condition:
+            next_deadline = min(self.deadline, self.matchday_check) if self.matchday_check is not None else self.deadline
             return {
                 "interval": self.interval,
-                "next_run_at": int(time.time() + max(0, self.deadline - time.monotonic())),
+                "next_run_at": int(time.time() + max(0, next_deadline - time.monotonic())),
                 "busy": self.pending or self.running,
             }
 
@@ -156,18 +160,28 @@ class RunSchedule:
             self.condition.notify()
             LOG.info("Automatisches Intervall auf %d Minuten geändert.", minutes)
 
+    def set_matchday_check(self, kickoff):
+        delay = kickoff - MATCHDAY_CHECK_LEAD_SECONDS - time.time() if kickoff is not None else 0
+        with self.condition:
+            self.matchday_check = time.monotonic() + delay if delay > 0 else None
+            self.condition.notify()
+
     def wait(self):
         with self.condition:
             while True:
-                remaining = self.deadline - time.monotonic()
+                now = time.monotonic()
+                deadline = min(self.deadline, self.matchday_check) if self.matchday_check is not None else self.deadline
+                remaining = deadline - now
                 if remaining > 0 and not self.pending:
                     self.condition.wait(timeout=remaining)
                     continue
                 manual = self.pending and remaining > 0
                 if manual:
                     self.pending = False
-                else:
+                elif self.deadline <= now:
                     self.deadline += self.interval
+                if self.matchday_check is not None and self.matchday_check <= now:
+                    self.matchday_check = None
                 self.running = True
                 return manual
 
@@ -192,6 +206,7 @@ class Manager:
         self.llm_key = llm_key
         self.competition_id = competition_id
         self.playing_time_retry_at = 0
+        self.kickoff = None
         self.token = None
         self.base = f"{BASE_URL}/leagues/{quote(league, safe='')}"
         self.db.execute("""
@@ -282,7 +297,7 @@ class Manager:
         )
         self.db.commit()
 
-    def decide(self, number, now, use_gemini, formations, sales, bids, bid_budget, fallback_bids, names, playing_time):
+    def decide(self, number, now, use_gemini, formations, sales, bids, finance, fallback_bids, names, playing_time):
         sale_index = 0 if sales else -1
         fallback = (sale_index, 0 if formations[sale_index] else -1, fallback_bids)
         if not use_gemini:
@@ -309,8 +324,7 @@ class Manager:
                 for sale_index, options in formations.items()
             }
             context = {
-                "bid_budget": bid_budget,
-                "friday_checkpoint": "Freitag 15:30 Europe/Berlin",
+                **finance,
                 "formations_without_sale": lineup_options[-1],
                 "points_weights": POINTS_WEIGHTS,
                 "trade_weights": TRADE_WEIGHTS,
@@ -429,7 +443,12 @@ class Manager:
         active = self.pending(now)
         keys = {(kind, key) for kind, key, _ in active}
         local_now = datetime.fromtimestamp(now, BERLIN)
-        checkpoint, protected = friday_window(local_now)
+        self.kickoff = self.overview.kickoff(self.token, local_now.date(), now)
+        checkpoint = self.kickoff
+        protected = checkpoint is None or checkpoint - now <= RECOVERY_WINDOW_SECONDS
+        market_value = squad_value(squad)
+        credit_limit = trading_credit_limit(market_value)
+        credit = trading_credit(market_value, checkpoint, now)
         advisor = load_forecast(self.forecast)
         forecasts = self.overview.forecasts(self.token, [*squad, *market], advisor, local_now.date(), now)
         overview = self.overview.collect(self.token, current, squad, market, {}, forecasts, active, now)
@@ -447,10 +466,35 @@ class Manager:
         unknown_commitments = (not overview["bids_identified"] or overview["bids_partial"]
                                or any(bid["amount"] is None for bid in overview["bids"]))
         locked_funds = sum(open_bids.values())
-        available = max(0, budget - locked_funds - 1) if not unknown_commitments else 0
+        projected_balance = budget - locked_funds
+        credit_until = max(0, checkpoint - now - RECOVERY_WINDOW_SECONDS) if checkpoint is not None else 0
+        recovery_floor = credit_limit if checkpoint is None else credit
+        recovery_gap = max(0, -recovery_floor - projected_balance)
+        cancellations = []
+        if recovery_gap:
+            slots = lineup_slots(selectable)
+            for player in sorted(market, key=lambda p: (
+                lineup_slots([*selectable, p]) > slots, -(open_bids.get(str(p["i"]), 0))
+            )):
+                pid = str(player["i"])
+                offers = confirmed_bids.get(pid, [])
+                if len(offers) != 1 or ("withdraw_bid", pid) in keys or pid in owned:
+                    continue
+                offer = offers[0]
+                expiry = player.get("exs")
+                if not offer.get("offer_id") or type(expiry) is not int or expiry <= 0:
+                    continue
+                route = f"market/{quote(pid, safe='')}/offers/{quote(offer['offer_id'], safe='')}"
+                cancellations.append(Action("withdraw_bid", pid, route, None, offer["amount"],
+                                            expiry + BID_SETTLEMENT_BUFFER))
+                recovery_gap -= offer["amount"]
+                if recovery_gap <= 0:
+                    break
+
+        available = max(0, projected_balance + credit) if not unknown_commitments else 0
         candidates = list(market_candidates(market, owned, open_bids, available))
         stale_bids = []
-        if not unknown_commitments and budget > locked_funds:
+        if available > 0:
             for player in market:
                 pid = str(player["i"])
                 own_offers = confirmed_bids.get(pid, [])
@@ -466,27 +510,37 @@ class Manager:
                     LOG.info("Gebot unter Marktwert für %s: Angebots-ID fehlt", pid)
         analysis_pool = [*candidates, *(player for player, _ in stale_bids)]
         rolls = {str(player["i"]): random() for player in analysis_pool}
-        matchups = self.overview.matchups(self.token, analysis_pool, local_now.date(), now)
+        matchups = self.overview.matchups(self.token, [*analysis_pool, *squad], local_now.date(), now)
         playing_time, points = self.squad_form(squad, analysis_pool)
-        debt = max(0, 1 + locked_funds - budget) if protected else 0
-        sales = sales_options(squad, selectable, playing_time, points, forecasts, protected, debt)
+        debt = max(0, recovery_gap)
+        if protected and checkpoint is not None:
+            debt = max(debt, -budget)
+        sales = sales_options(squad, selectable, playing_time, points, forecasts, protected, debt, matchups)
         sales = [sale for sale in sales if not any((kind, sale.action.key) in keys for kind in ("sell", "accept"))]
+        sale_choices = sales[:5]
         sale = sales[0] if sales else None
+        # A sale can reduce the collateral. Its proceeds are available only after Kickbase credits them.
+        planned_value = market_value - max((item.action.amount for item in sale_choices), default=0)
+        planning_credit = trading_credit(max(0, planned_value), checkpoint, now)
+        available = max(0, projected_balance + planning_credit) if not unknown_commitments else 0
 
         # Open bids can improve future coverage, but cannot secure the actual lineup.
         remaining_squad = [p for p in selectable if not sale or str(p["i"]) != sale.action.key]
-        seconds_to_checkpoint = checkpoint.timestamp() - now if protected and local_now < checkpoint else None
+        seconds_to_checkpoint = max(0, checkpoint - now) if protected and checkpoint is not None else None
         projected = [*remaining_squad, *(p for p in market if str(p["i"]) in open_bids
                      and (seconds_to_checkpoint is None
                           or type(p.get("exs")) is int and p["exs"] <= seconds_to_checkpoint))]
         remaining_budget = available
+        remaining_cash = max(0, projected_balance)
         replacements = []
         for player, old in stale_bids:
             pid = str(player["i"])
             limit = remaining_budget + open_bids[pid]
+            cash_limit = remaining_cash + open_bids[pid]
             eligible = list(market_candidates([player], owned, (), limit))
             without_player = [p for p in projected if str(p["i"]) != pid]
-            ranked = bid_options(eligible, without_player, points, playing_time, forecasts, matchups, rolls, limit)
+            ranked = bid_options(eligible, without_player, points, playing_time, forecasts, matchups, rolls, limit,
+                                 cash=cash_limit, credit_until=credit_until)
             route = f"market/{quote(pid, safe='')}/offers"
             expiry = player["exs"]
             if ranked:
@@ -498,7 +552,7 @@ class Manager:
                 if type(asking) is not int or asking <= 0:
                     continue
                 amount = max(value, asking)
-                if amount > limit:
+                if amount > min(limit, cash_limit):
                     LOG.info("Gebot unter Marktwert für %s: Budget für Erhöhung fehlt", pid)
                     continue
                 bid = Transfer(Action("bid", pid, route, {"price": amount}, amount,
@@ -506,15 +560,22 @@ class Manager:
                                {"price": amount, "expires_in": expiry, "market_value": value, "priority": "mid",
                                 "overpay_pct": overpay_percentage(amount, value)},
                                "Vorhandenes Gebot an den Marktwert anpassen")
-            remaining_budget -= max(0, bid.action.amount - open_bids[pid])
+            increase = max(0, bid.action.amount - open_bids[pid])
+            remaining_budget -= increase
+            if bid.metrics.get("requires_cash", True):
+                remaining_cash -= increase
             withdraw = Action("withdraw_bid", pid, f"{route}/{quote(old['offer_id'], safe='')}", None,
                               old["amount"], expiry + BID_SETTLEMENT_BUFFER)
             replacements.append((withdraw, bid))
 
         candidates = list(market_candidates(candidates, owned, open_bids, remaining_budget))
-        bid_budget = remaining_budget
+        finance = {
+            "bid_budget": remaining_budget, "cash_bid_budget": min(remaining_budget, remaining_cash),
+            "kickoff": checkpoint, "squad_value": market_value, "trading_credit": credit,
+            "projected_balance": projected_balance, "recovering_for_matchday": protected,
+        }
         ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
-                              remaining_budget, seconds_to_checkpoint)
+                              remaining_budget, seconds_to_checkpoint, cash=remaining_cash, credit_until=credit_until)
         market_scores = {bid.action.key: bid.metrics for bid in ranking}
         model_bids = ranking
         fallback_bids = []
@@ -522,20 +583,23 @@ class Manager:
             best = ranking[0]
             fallback_bids.append(best)
             remaining_budget -= best.action.amount
+            if best.metrics["requires_cash"]:
+                remaining_cash -= best.action.amount
             projected.append(next(player for player in candidates if str(player["i"]) == best.action.key))
             candidates = [p for p in candidates if str(p["i"]) != best.action.key
                           and max(p["mv"], p.get("prc", p.get("price"))) <= remaining_budget]
             ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
-                                  remaining_budget, seconds_to_checkpoint)
+                                  remaining_budget, seconds_to_checkpoint, cash=remaining_cash, credit_until=credit_until)
 
         names = {str(player["i"]): player_name(player) for player in [*market, *squad]}
-        sale_choices = sales[:5]
-        formations = {-1: lineup_options(selectable, playing_time, points) if budget >= 0 else []}
+        formations = {-1: lineup_options(selectable, playing_time, points, matchups)}
         for index, candidate_sale in enumerate(sale_choices):
             available_players = [p for p in selectable if str(p["i"]) != candidate_sale.action.key]
-            formations[index] = lineup_options(available_players, playing_time, points) if budget >= 0 else []
+            formations[index] = lineup_options(available_players, playing_time, points, matchups)
+        if protected:
+            formations = {index: options[:1] for index, options in formations.items()}
         sale_index, formation_index, bids = self.decide(
-            number, now, use_gemini, formations, sale_choices, model_bids, bid_budget, fallback_bids, names, playing_time
+            number, now, use_gemini, formations, sale_choices, model_bids, finance, fallback_bids, names, playing_time
         )
         sale = sale_choices[sale_index] if sale_index >= 0 else None
         remaining_squad = [p for p in selectable if not sale or str(p["i"]) != sale.action.key]
@@ -545,9 +609,10 @@ class Manager:
             "available": available, "budget": budget, "locked_funds": locked_funds,
             "lineup": lineup,
             "market_scores": market_scores,
-            "friday": {"checkpoint": int(checkpoint.timestamp()), "protected": protected,
-                       "lineup_slots": lineup_slots(selectable), "budget_after_bids": budget - locked_funds,
-                       "bids_unconfirmed": unknown_commitments},
+            "matchday": {"checkpoint": checkpoint, "protected": protected, "squad_value": market_value,
+                         "credit_limit": credit_limit, "active_credit": credit,
+                         "lineup_slots": lineup_slots(selectable), "budget_after_bids": projected_balance,
+                         "bids_unconfirmed": unknown_commitments},
             "transfer_plan": [
                 {"kind": plan.action.kind, "player": names[plan.action.key], "reason": plan.reason, **plan.metrics}
                 for plan in [*([sale] if sale else []), *bids]
@@ -555,13 +620,27 @@ class Manager:
                 {**bid.metrics, "kind": "raise_bid", "player": names[bid.action.key], "old_price": withdraw.amount,
                  "reason": "Bisheriges Gebot liegt unter dem aktuellen Marktwert"}
                 for withdraw, bid in replacements
+            ] + [
+                {"kind": "withdraw_bid", "player": names[action.key], "price": action.amount,
+                 "reason": "Gebundenes Budget für den Spieltag freimachen"}
+                for action in cancellations
             ],
             "playing_time": {pid: {"percentage": percentage, "games": games}
                              for pid, (percentage, games) in playing_time.items()},
             "players": names,
         }
         try:
-            if lineup:
+            for action in cancellations:
+                try:
+                    self.execute(action, int(time.time()))
+                except (requests.RequestException, ValueError):
+                    LOG.warning("Gebot %s konnte für den Spieltag nicht bestätigt zurückgezogen werden.", action.key)
+                else:
+                    if self.live:
+                        locked_funds = max(0, locked_funds - action.amount)
+
+            recovering = protected and checkpoint is not None and budget < locked_funds
+            if lineup and budget >= 0 and not recovering:
                 selected = actual_selection(current, squad)
                 unchanged = selected == lineup["players"] and current.get("type", lineup["type"]) == lineup["type"]
                 if not unchanged:
@@ -571,10 +650,46 @@ class Manager:
                                      int(time.time()))
 
             if sale:
-                _, protect_now = friday_window(datetime.now(BERLIN))
+                protect_now = checkpoint is None or checkpoint - time.time() <= RECOVERY_WINDOW_SECONDS
                 if not protect_now or lineup_slots(remaining_squad) == lineup_slots(selectable):
                     LOG.info("Transferauswahl %s %s: %s", sale.action.kind, sale.action.key, sale.reason)
                     self.execute(sale.action, int(time.time()))
+            if recovering:
+                # Cash from a sale is usable only after Kickbase reports a higher balance.
+                recovery_squad = [p for p in squad if not sale or str(p["i"]) != sale.action.key]
+                credited = True
+                if self.live and sale:
+                    updated_budget = get_budget(self.token, self.league, retry_rate_limits=False, timeout=4)
+                    credited = updated_budget > budget
+                    budget = updated_budget
+                while self.live and credited and budget < locked_funds and time.time() < checkpoint:
+                    options = sales_options(recovery_squad, remaining_squad, playing_time, points, forecasts,
+                                            True, locked_funds - budget, matchups)
+                    extra_sale = next((p for p in options if not any((kind, p.action.key) in keys
+                                       for kind in ("sell", "accept"))), None)
+                    if not extra_sale:
+                        break
+                    self.execute(extra_sale.action, int(time.time()))
+                    snapshot["transfer_plan"].append({
+                        "kind": "sell", "player": names[extra_sale.action.key], "reason": extra_sale.reason,
+                        **extra_sale.metrics,
+                    })
+                    recovery_squad = [p for p in recovery_squad if str(p["i"]) != extra_sale.action.key]
+                    remaining_squad = [p for p in remaining_squad if str(p["i"]) != extra_sale.action.key]
+                    updated_budget = get_budget(self.token, self.league, retry_rate_limits=False, timeout=4)
+                    if updated_budget <= budget:
+                        break
+                    budget = updated_budget
+                recovery_lineups = lineup_options(remaining_squad, playing_time, points, matchups)
+                lineup = recovery_lineups[0][0] if recovery_lineups else None
+                snapshot["lineup"] = lineup
+                snapshot["matchday"]["lineup_slots"] = lineup_slots(remaining_squad)
+                snapshot["matchday"]["budget_after_bids"] = budget - locked_funds
+                if lineup and budget >= 0 and actual_selection(current, squad) != lineup["players"]:
+                    key = json.dumps(lineup, sort_keys=True)
+                    if ("lineup", key) not in keys:
+                        self.execute(Action("lineup", key, "lineup", lineup, hold_seconds=LINEUP_HOLD_SECONDS),
+                                     int(time.time()))
 
             for withdraw, bid in replacements:
                 write_time = int(time.time())
@@ -582,6 +697,8 @@ class Manager:
                     continue
                 LOG.info("Transferauswahl Gebot %s erhöhen: %d → %d", bid.action.key, withdraw.amount, bid.action.amount)
                 self.execute(withdraw, write_time)
+                if self.live:
+                    locked_funds = max(0, locked_funds - open_bids[bid.action.key]) + bid.action.amount
                 self.execute(bid.action, int(time.time()))
 
             for bid in bids:
@@ -589,15 +706,22 @@ class Manager:
                 if write_time >= now + bid.metrics["expires_in"]:
                     continue
                 LOG.info("Transferauswahl Gebot %s: %s", bid.action.key, bid.reason)
+                if self.live:
+                    locked_funds += bid.action.amount
                 self.execute(bid.action, write_time)
-            if not bids and not sale and not replacements:
+            if not bids and not sale and not replacements and not cancellations:
                 LOG.info("Keine Transfers: %s",
                          "offene Gebote nicht vollständig bestätigt" if unknown_commitments
                          else "kein passender Kauf oder Verkauf verfügbar")
-            if protected and (lineup is None or budget - locked_funds <= 0):
-                LOG.warning("Freitagsziel offen: %d/11 verfügbare Plätze, Kontostand nach Geboten %d",
-                            lineup_slots(selectable), budget - locked_funds)
+            if protected and checkpoint is not None and (lineup is None or budget - locked_funds < 0
+                                                         or unknown_commitments):
+                LOG.warning("Spieltag noch nicht bereit: %d/11 verfügbare Plätze, Kontostand nach Geboten %d",
+                            lineup_slots(remaining_squad), budget - locked_funds)
         finally:
+            snapshot["budget"] = budget
+            snapshot["locked_funds"] = locked_funds
+            snapshot["matchday"]["budget_after_bids"] = budget - locked_funds
+            snapshot["available"] = max(0, budget + planning_credit - locked_funds) if not unknown_commitments else 0
             dashboard_time = int(time.time())
             snapshot["overview"] = self.overview.collect(
                 self.token, current, squad, market, points, forecasts, self.pending(dashboard_time),
@@ -655,6 +779,7 @@ def main():
                         return 1
                 finally:
                     schedule.finish(manual)
+                    schedule.set_matchday_check(manager.kickoff)
                 if forecast_enabled:
                     today = datetime.now(BERLIN).date()
                     if github_forecast:
