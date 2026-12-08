@@ -384,6 +384,7 @@ display(low_points_df[[
 ]])
 print("Points are based on completed matchdays in the cached performance data, not live official totals.")
 
+opponent_df = pd.DataFrame()
 # Enrich the already fetched roster snapshot after the own-player report.
 opponent_analysis_ok = False
 try:
@@ -413,6 +414,37 @@ except Exception as exc:
 if not opponent_analysis_ok or len(live_values) != len(ids):
     print("REPORT INCOMPLETE: opponent roster or live player coverage failed. Do not treat this as a successful run.")
     raise SystemExit(2)
+
+# Three upcoming real Bundesliga opponents per relevant player.
+# Separate output per fixture lets ChatGPT choose any horizon later.
+try:
+    from features.predictions.fixture_scores import (
+        report as fixture_report, player_scores, VARIANTS, CRITERIA,
+        STANDARD, RANGES, FIXTURE_WEIGHTS, PLAYER_WEIGHTS)
+    print("\n=== NEXT THREE FIXTURES: METHOD ===")
+    print("Higher = more favourable; heuristic scores, not win or lineup probabilities.")
+    print("Criteria:", dict(zip(CRITERIA, STANDARD)), "ranges:", dict(zip(CRITERIA,RANGES)))
+    print("Fixture weights:", FIXTURE_WEIGHTS, "weight scenarios:",len(VARIANTS))
+    print("Table: reverse rank percentile; form: reverse last-five points rate.")
+    print("Injuries: AP-weighted absence share x400, capped at 100; doubts half; current snapshot, not future prognosis.")
+    print("Workload: matches in prior 7 days, incl. DFB Cup and UEFA competitions; 3 matches =100. Public ESPN schedule, no account data sent.")
+    print("Position proxy: GK/DEF weaker opposing attack; MF attack/defence blend; FWD goals conceded. Goals per match, not actual positional Kickbase points conceded.")
+    print("Missing criteria: renormalized partial scores, coverage explicitly printed. Rank ranges only among complete players.")
+    fixture_rows, fixture_summary = fixture_report(token, ids)
+    print("\n=== NEXT THREE FIXTURES: PER PLAYER AND MATCH ===")
+    print(fixture_rows.to_string(index=False,float_format=lambda x:f"{x:.2f}"))
+    print("\n=== FIXTURE SCORE SENSITIVITY ===")
+    print(fixture_summary.to_string(index=False,float_format=lambda x:f"{x:.2f}"))
+    print("Complete fixture coverage:",int(fixture_summary["full_criteria"].sum()),"/",len(ids))
+    print("\n=== GENERAL PLAYER SCORE ===")
+    print("Weights: recent points, 60min appearance proxy, fixture score, relative daily MV trend, recent points per million, season average:",PLAYER_WEIGHTS)
+    print("Scales: 150 points/game=100; 10 points/game per million EUR=100; daily MV change -3% to +3% maps 0 to 100. Own availability listed separately.")
+    combined_scores = player_scores(fixture_summary, squad_recommendations_df, full_market_df,
+        opponent_df, point_stats, start_estimates, live_predictions_df, live_values)
+    print(combined_scores.sort_values("player_standard",ascending=False,na_position="last").to_string(index=False,float_format=lambda x:f"{x:.2f}"))
+except Exception as exc:
+    print(f"FIXTURE SCORE WARNING: {type(exc).__name__}: {exc}")
+    print("Fixture analysis unavailable; no fixture values invented.")
 
 # Send email with recommendations
 send_mail(manager_budgets_df, market_recommendations_df, squad_recommendations_df, email)
