@@ -28,6 +28,11 @@ def training_snapshot(reset=False):
 
 def refresh_relevant(token, ids, old, force=False):
     ids = sorted(set(map(str, ids)))
+    old = old.copy()
+    if not old.empty:
+        old["player_id"] = old["player_id"].astype(str)
+        for col in ("date","md"):
+            old[col] = pd.to_datetime(old[col], format="mixed", errors="coerce").dt.strftime("%Y-%m-%d")
     if not ids:
         raise ValueError("No current league players; refusing to refresh")
     expected = market_date()
@@ -57,13 +62,19 @@ def refresh_relevant(token, ids, old, force=False):
         old_date = pd.to_datetime(prev_mv["date"].iloc[-1]).date() if not prev_mv.empty else None
         old_mv = prev_mv["mv"].iloc[-1] if not prev_mv.empty else None
         last_match, last_market = meta.get(pid, (None, None))
+        # Bootstrap once from the previous complete refresh if its market history
+        # dates are newer than the last elapsed matchday and performance exists.
+        if pid not in meta and old_date is not None and match_marker not in (None,"none"):
+            if old_date > datetime.fromisoformat(match_marker).astimezone(ZoneInfo("Europe/Berlin")).date() and previous["p"].notna().any():
+                last_match = match_marker
         # If today's published history already matches live MV, no history request.
         # 500k players may have sparse history, so a prior same-day check is enough.
         history_needed = force or prev_mv.empty or old_mv != live_mv or (
             old_date < expected and last_market != str(expected))
         perf_needed = force or previous.empty or (match_marker is not None and last_match != match_marker)
         if not history_needed and not perf_needed:
-            return pid, None, live_mv, last_match, last_market, old_date, None
+            warning = None if old_date is not None and old_date >= expected and old_mv == live_mv else "History not current or sparse"
+            return pid, None, live_mv, last_match, last_market, old_date, warning
         if history_needed:
             mv = pd.DataFrame(get_player_market_value(token, 1, pid, 365))
         else:
@@ -120,16 +131,22 @@ def refresh_relevant(token, ids, old, force=False):
         frames = [old[~old["player_id"].astype(str).isin(updated)]] if not old.empty else []
         frames.extend(frame for _,frame,*_ in results if frame is not None)
         combined = pd.concat(frames, ignore_index=True)
+        combined["player_id"] = combined["player_id"].astype(str)
+        for col in ("date","md"):
+            combined[col] = pd.to_datetime(combined[col], format="mixed", errors="coerce").dt.strftime("%Y-%m-%d")
+        combined = combined.drop_duplicates(["player_id","date"], keep="last")
         with sqlite3.connect(DB) as con:
             combined.to_sql("league_refresh_stage", con, if_exists="replace", index=False)
             con.execute("BEGIN IMMEDIATE")
             con.execute("DROP TABLE IF EXISTS player_data_1d")
             con.execute("ALTER TABLE league_refresh_stage RENAME TO player_data_1d")
-            con.executemany("INSERT OR REPLACE INTO league_refresh_meta VALUES (?,?,?)",
-                            [(p,m,c) for p,frame,live,m,c,d,w in results if frame is not None])
             con.commit()
     else:
         combined = old
+    with sqlite3.connect(DB) as con:
+        con.executemany("INSERT OR REPLACE INTO league_refresh_meta VALUES (?,?,?)",
+                        [(p,m,c) for p,frame,live,m,c,d,w in results if live is not None and (frame is not None or w is None)])
+        con.commit()
     # Only use forecasts where actual dated history matches the live market value.
     valid = {p for p,frame,live,m,c,d,w in results if live is not None and d is not None and d >= expected and w is None}
     live_values = {p:live for p,frame,live,m,c,d,w in results if live is not None}
