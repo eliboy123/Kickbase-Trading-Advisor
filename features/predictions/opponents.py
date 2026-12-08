@@ -13,7 +13,7 @@ def parse_squad(payload):
         if isinstance(value, list):
             if value and all(isinstance(p, dict) and
                 str(p.get("pi", p.get("i", p.get("id", "")))).isdigit() and
-                any(k in p for k in ("pos", "mv", "ln", "n", "playerName"))
+                any(k in p for k in ("pos", "mv", "ln", "pn", "n", "playerName"))
                 for p in value):
                 return [value]
             return []
@@ -23,6 +23,8 @@ def parse_squad(payload):
                 if key in ("it", "pl", "players", "squad", "items", "data", "team", "p"):
                     found.extend(scan(child, depth + 1))
             return found
+        return []
+    if isinstance(payload, dict) and payload.get("nps") == 0 and payload.get("it") == []:
         return []
     found = scan(payload)
     if len(found) != 1:
@@ -38,11 +40,16 @@ def parse_squad(payload):
     records = []
     for p in found[0]:
         pid = str(p.get("pi", p.get("i", p.get("id"))))
-        records.append(dict(player_id=pid, live_name=p.get("ln", p.get("n", p.get("playerName"))),
+        records.append(dict(player_id=pid, live_name=p.get("pn", p.get("ln", p.get("n", p.get("playerName")))),
                             live_team=p.get("tn"), live_position=p.get("pos"), live_mv=p.get("mv"),
-                            live_start_probability=p.get("prob")))
+                            live_start_probability=p.get("prob"),
+                            lineup_slot=p.get("lo"), api_season_points=p.get("p"),
+                            api_avg_points=p.get("ap"), acquisition_price_api=p.get("prc")))
     if len({p["player_id"] for p in records}) != len(records):
         raise ValueError("Duplicate roster IDs")
+    if isinstance(payload, dict) and payload.get("nps") is not None:
+        if int(payload["nps"]) != len(records):
+            raise ValueError(f"Squad count mismatch: {len(records)}/{payload['nps']}")
     return records
 
 
@@ -56,6 +63,8 @@ def fetch_opponent_rosters(token, league_id):
     for name, mid in opponents.items():
         try:
             payload = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/managers/{mid}/squad", token)
+            if isinstance(payload, dict) and payload.get("u") is not None and str(payload["u"]) != mid:
+                raise ValueError("Manager identity mismatch")
             rosters[name] = parse_squad(payload)
         except Exception as exc:
             errors[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
@@ -105,7 +114,7 @@ def fetch_opponent_rosters(token, league_id):
     for name in opponents:
         group = rosters.get(name)
         ids = {p["player_id"] for p in group} if group else set()
-        if not group or seen.intersection(ids):
+        if group is None or seen.intersection(ids):
             coverage.append(dict(manager=name, roster_count=None, status="Unavailable", detail=errors.get(name,"Missing or conflicting roster")))
             continue
         seen.update(ids)
@@ -136,7 +145,20 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
         roster[field] = roster[live].combine_first(roster[field])
     roster["mv_source"] = roster["live_mv"].notna().map({True:"live", False:"historical"})
     roster["mv"] = pd.to_numeric(roster["mv"], errors="coerce")
+    # For missing names/teams and current market values, reuse already fetched
+    # competition details from the targeted refresh cache.
     if detailed_status:
+        for idx in roster.index:
+            pid = roster.at[idx, "player_id"]
+            try:
+                detail = get_json_with_token(f"{BASE_URL}/competitions/1/players/{pid}", token)
+                for field, key in (("last_name","ln"),("team_name","tn"),("position","pos"),("mv","mv")):
+                    if detail.get(key) is not None and (field == "mv" or pd.isna(roster.at[idx, field])):
+                        roster.at[idx, field] = detail[key]
+                        if field == "mv":
+                            roster.at[idx,"mv_source"] = "live"
+            except Exception:
+                pass
         roster = roster.merge(get_current_availability(token, roster["player_id"]), on="player_id", how="left", validate="many_to_one")
     else:
         roster["availability_status"] = "Unbekannt"
