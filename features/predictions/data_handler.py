@@ -42,62 +42,30 @@ def create_player_data_table():
     conn.commit()
 
 def check_if_data_reload_needed():
-    """Check if data reload is needed based on the last entry with null market value"""
-
-    print("\nData reload needed, this takes a few minutes...")
-    return True # Due to some issues with the data, we always reload for now, until fixed
-
+    """Refresh once per market-value day; allow explicit manual refresh."""
+    import os
+    from pathlib import Path
+    if os.getenv("KICK_FORCE_RELOAD") == "1":
+        print("Manual historical data refresh requested.")
+        return True
     now = datetime.now(ZoneInfo("Europe/Berlin"))
-    today_date = now.date()
-
-    # Get nearest entry to today where mv is null
-    with sqlite3.connect("player_data_total.db") as conn:
-        cursor = conn.cursor()
-
-        # Get the most recent date where mv is NULL
-        cursor.execute("SELECT date FROM player_data_1d WHERE mv IS NULL ORDER BY date ASC LIMIT 1;")
-        last_null_entry = cursor.fetchone()
-
-        # convert last_null_entry (timestamp) to date
-        if last_null_entry is not None:
-            last_null_entry = datetime.fromisoformat(last_null_entry[0]).date()
-
-        # Get the most recent date where mv is NOT NULL and at least 100 rows have this date
-        # Hardcoded 100, bc if a player transfers on day x, he immediately has a mv value on day x and we dont want that
-        cursor.execute("""
-            SELECT date
-            FROM player_data_1d
-            WHERE mv IS NOT NULL
-            GROUP BY date
-            HAVING COUNT(*) >= 100
-            ORDER BY date DESC
-            LIMIT 1;
-        """)
-        last_non_null_entry = cursor.fetchone()
-
-        # convert last_non_null_entry (timestamp) to date
-        if last_non_null_entry is not None:
-            last_non_null_entry = datetime.fromisoformat(last_non_null_entry[0]).date()
-
-        # If there are no entries with null mv or no entries with non-null mv, we need to reload
-        if last_null_entry is None or last_non_null_entry is None:
-            return True
-
-        # Cutoff-Time: 22:15 Uhr
-        cutoff = now.replace(hour=22, minute=15, second=0, microsecond=0)
-
-        # If it is before 22:15 then yesterday should exist in the database with a mv value or today should exist with a null mv value
-        if now < cutoff and (last_non_null_entry == today_date - timedelta(days=1) or last_null_entry == today_date):
+    expected = now.date() if (now.hour, now.minute) >= (22, 15) else now.date() - timedelta(days=1)
+    try:
+        with sqlite3.connect("player_data_total.db") as conn:
+            row = conn.execute("""
+                SELECT SUBSTR(date, 1, 10), COUNT(DISTINCT player_id)
+                FROM player_data_1d WHERE mv IS NOT NULL
+                GROUP BY SUBSTR(date, 1, 10)
+                HAVING COUNT(DISTINCT player_id) >= 100
+                ORDER BY 1 DESC LIMIT 1
+            """).fetchone()
+        if row and datetime.fromisoformat(row[0]).date() >= expected:
+            print(f"Historical cache current: {row[0]}, {row[1]} players. Skipping reload.")
             return False
-
-        # If it is after 22:15 today should exist in the database with a mv value
-        elif now >= cutoff and last_non_null_entry == today_date:
-            return False
-        
-        # Any other case we need to reload
-        else:
-            print("\nData reload needed, this takes a few minutes...")
-            return True
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        print(f"Historical cache check failed: {type(exc).__name__}")
+    print("Data reload needed, this takes a few minutes...")
+    return True
 
 
 def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, reload_data):
@@ -157,7 +125,7 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
                 return merged_df
 
             # Use ThreadPoolExecutor to parallelize player fetching
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                 comp_dfs = list(executor.map(process_player, players))
             
             comp_final_df = pd.concat(
