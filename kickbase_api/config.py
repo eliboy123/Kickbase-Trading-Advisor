@@ -14,19 +14,23 @@ _next = 0.0
 _calls = 0
 _hits = 0
 _limits = 0
+_blocked = False
 _started = time.monotonic()
 # Conservative default; not a claim about Kickbase's actual limit.
 _interval = max(0.25, float(os.getenv("KICK_REQUEST_INTERVAL", "0.5")))
-_cache_enabled = os.getenv("KICK_ANALYSIS_CACHE") == "1"
+_cache_enabled = False
 
 def get_json_with_token(url, token):
     """Serialize GETs, respect server cooldown and reuse analysis snapshots only."""
-    global _next, _calls, _hits, _limits
+    global _next, _calls, _hits, _limits, _blocked
     key = (token, url)
     with _lock:
         if _cache_enabled and key in _cache:
             _hits += 1
             return copy.deepcopy(_cache[key])
+        if _blocked:
+            raise RuntimeError("Kickbase rate limit: further network requests stopped for this run")
+        waited = 0
         for attempt in range(5):
             time.sleep(max(0, _next - time.monotonic()))
             _calls += 1
@@ -48,8 +52,10 @@ def get_json_with_token(url, token):
                             pass
                 _next = time.monotonic() + delay
                 print(f"Rate limit: shared cooldown {delay:.0f}s", flush=True)
-                if delay > 300:
-                    raise RuntimeError("Kickbase requested a cooldown over five minutes; retry later")
+                waited += delay
+                if waited > 180 or attempt == 4:
+                    _blocked = True
+                    raise RuntimeError("Kickbase rate limit: cooldown budget exhausted; retry later")
                 continue
             resp.raise_for_status()
             data = resp.json()
