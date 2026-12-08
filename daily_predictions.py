@@ -384,11 +384,13 @@ display(low_points_df[[
 ]])
 print("Points are based on completed matchdays in the cached performance data, not live official totals.")
 
-# Opponent requests run last: own live market, bids and roster have priority.
+# Enrich the already fetched roster snapshot after the own-player report.
+opponent_analysis_ok = False
 try:
     opponent_df, opponent_coverage = opponent_inventory(
         token, league_id, live_predictions_df, start_estimates, point_stats,
         detailed_status=True, snapshot=opponent_snapshot)
+    opponent_analysis_ok = not opponent_coverage.empty and opponent_coverage["status"].eq("OK").all()
     print("\n=== OPPONENT ROSTER COVERAGE ===")
     display(opponent_coverage)
     print("\n=== OPPONENT SQUADS ===")
@@ -405,7 +407,12 @@ try:
         print("\n=== OPPONENT CHANGES SINCE LAST COMPLETE SNAPSHOT ===")
         display(compare_and_store_snapshot(league_id, opponent_df, opponent_coverage))
 except Exception as exc:
+    opponent_analysis_ok = False
     print(f"Opponent analysis unavailable: {type(exc).__name__}")
+
+if not opponent_analysis_ok or len(live_values) != len(ids):
+    print("REPORT INCOMPLETE: opponent roster or live player coverage failed. Do not treat this as a successful run.")
+    raise SystemExit(2)
 
 # Send email with recommendations
 send_mail(manager_budgets_df, market_recommendations_df, squad_recommendations_df, email)
