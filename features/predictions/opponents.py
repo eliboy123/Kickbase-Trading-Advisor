@@ -119,3 +119,41 @@ def trade_matches(own, summary, roster):
                                    market_value=mv, available_budget_est=budget,
                                    reason="Position depth below heuristic target"))
     return pd.DataFrame(result)
+
+def compare_and_store_snapshot(league_id, roster, coverage):
+    """Compare only complete opponent roster snapshots; preserve old on partial data."""
+    import json
+    import os
+    from datetime import datetime, timezone
+    from pathlib import Path
+    if coverage.empty or not coverage["status"].eq("OK").all():
+        print("Opponent snapshot not replaced: incomplete coverage.")
+        return pd.DataFrame()
+    directory = Path("runs") / ".opponent-snapshots"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # League ID is only used as a local filename, never emitted to the report.
+    import hashlib
+    key = hashlib.sha256(str(league_id).encode()).hexdigest()[:16]
+    path = directory / (key + ".json")
+    cols = ["manager","player_id","last_name","mv","mv_source"]
+    records = json.loads(roster[cols].to_json(orient="records"))
+    changes = []
+    try:
+        prior = json.loads(path.read_text())
+        print("Previous complete opponent snapshot:", prior["timestamp"])
+        old = {(p["manager"],p["player_id"]):p for p in prior["players"]}
+        new = {(p["manager"],p["player_id"]):p for p in records}
+        for k in sorted(old.keys() | new.keys()):
+            a,b = old.get(k),new.get(k)
+            if a is None:
+                changes.append(dict(manager=k[0],player=b["last_name"],change="Added",mv_change=None))
+            elif b is None:
+                changes.append(dict(manager=k[0],player=a["last_name"],change="Removed",mv_change=None))
+            elif a["mv_source"] == b["mv_source"] == "live" and a["mv"] is not None and b["mv"] is not None and a["mv"] != b["mv"]:
+                changes.append(dict(manager=k[0],player=b["last_name"],change="Market value",mv_change=b["mv"]-a["mv"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        print("No readable previous complete opponent snapshot.")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"timestamp":datetime.now(timezone.utc).isoformat(),"players":records},ensure_ascii=False))
+    os.replace(tmp,path)
+    return pd.DataFrame(changes,columns=["manager","player","change","mv_change"])
