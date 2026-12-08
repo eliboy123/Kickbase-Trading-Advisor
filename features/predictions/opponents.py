@@ -3,9 +3,9 @@ import pandas as pd
 from kickbase_api.config import BASE_URL, get_json_with_token
 from kickbase_api.manager import get_managers
 from kickbase_api.user import get_username
-from features.predictions.availability import decode_status
+from features.predictions.availability import get_current_availability
 
-def opponent_inventory(token, league_id, predictions, start_estimates, point_stats):
+def opponent_inventory(token, league_id, predictions, start_estimates, point_stats, detailed_status=False):
     own = get_username(token)
     rows, coverage = [], []
     for name, mid in get_managers(token, league_id):
@@ -26,8 +26,7 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
                                  live_name=p.get("ln"), live_team=p.get("tn"),
                                  live_position=p.get("pos"), live_mv=p.get("mv"),
                                  live_start_probability=p.get("prob"),
-                                 availability_status=decode_status(p.get("st")),
-                                 availability_note=p.get("stxt"))))
+                                 )))
             coverage.append(dict(manager=name, roster_count=len(items), status="OK"))
         except Exception as exc:
             coverage.append(dict(manager=name, roster_count=None,
@@ -55,6 +54,11 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
         roster[field] = roster[live].combine_first(roster[field])
     roster["mv_source"] = roster["live_mv"].notna().map({True:"live", False:"historical"})
     roster["mv"] = pd.to_numeric(roster["mv"], errors="coerce")
+    if detailed_status:
+        roster = roster.merge(get_current_availability(token, roster["player_id"]), on="player_id", how="left", validate="many_to_one")
+    else:
+        roster["availability_status"] = "Unbekannt"
+        roster["availability_note"] = None
     return roster.drop(columns=["live_name","live_team","live_position","live_mv"]), coverage
 
 def opponent_summary(roster, budgets):
