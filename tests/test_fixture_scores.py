@@ -73,6 +73,10 @@ class FixtureTests(unittest.TestCase):
         with patch.object(f,"get_json_with_token",side_effect=get),patch.object(f,"external_schedule",return_value=({"1":"a","2":"b"},[],[])):
             detail,summary=f.report("mock",{"11","22"},NOW)
         self.assertEqual(len(detail),6)
+        # Player position and positional matchup score must coexist.
+        self.assertEqual(set(detail["position"]), {2,4})
+        self.assertIn("position_score", detail.columns)
+        self.assertTrue(detail["position_score"].between(0,100).all())
         self.assertEqual(set(summary.player_id),{"11","22"})
         self.assertTrue(summary.full_criteria.all())
         self.assertNotEqual(summary.iloc[0].fixture_standard,summary.iloc[1].fixture_standard)
