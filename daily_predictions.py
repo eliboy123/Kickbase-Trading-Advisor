@@ -16,7 +16,10 @@ from dotenv import load_dotenv
 import os, pandas as pd
 
 # Load environment variables from .env file
-load_dotenv() 
+load_dotenv()
+from kickbase_api.config import enable_analysis_cache
+from features.predictions.opponents import opponent_inventory
+enable_analysis_cache() 
 
 # ----------------- Notes & TODOs -----------------
 
@@ -99,6 +102,21 @@ live_predictions_df = live_data_predictions(today_df, model, features)
 # Recent playing-time heuristic, not the official starting-XI probability.
 start_estimates = estimate_start_11_from_minutes(player_df)
 point_stats = calculate_kickbase_points(player_df)
+
+# Read-only opponent data; a failed optional endpoint must not hide own roster.
+try:
+    opponent_df, opponent_coverage = opponent_inventory(
+        token, league_id, live_predictions_df, start_estimates, point_stats)
+    print("\n=== OPPONENT ROSTER COVERAGE ===")
+    display(opponent_coverage)
+    print("\n=== OPPONENT SQUADS ===")
+    display(opponent_df)
+    if not opponent_df.empty:
+        print("\n=== OPPONENT POSITION COUNTS ===")
+        display(opponent_df.groupby(["manager", "position"], dropna=False).size().unstack(fill_value=0))
+except Exception as exc:
+    print(f"Opponent analysis unavailable: {type(exc).__name__}")
+
 print("\\nStart XI estimate: share of last completed matches with 60+ minutes (proxy only).")
 
 # Unfiltered live market inventory: shows ALL Kickbase offers, even if
