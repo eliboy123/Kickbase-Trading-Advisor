@@ -125,5 +125,32 @@ class TargetedTests(unittest.TestCase):
             self.assertEqual(live,{"1":200})
             self.assertEqual(set(combined.player_id),{"1","999"})
 
+    def test_new_player_updates_only_selected_ids_and_preserves_old_training_rows(self):
+        import pandas as pd
+        from features.predictions import targeted
+        day = targeted.market_date()
+        earlier = day-timedelta(days=1)
+        old = pd.DataFrame([dict(player_id="999",date=str(earlier),md=str(earlier),
+            mv=300,p=100,team_id="1",t1="1",t2="2",position=3,team_name="Club",
+            first_name="Old",last_name="Player",mp=90,ppm=1.1,t1g=1,t2g=0,won=1,k=None,competition_id=1)])
+        with tempfile.TemporaryDirectory() as tmp:
+            db = str(Path(tmp)/"test.db")
+            with sqlite3.connect(db) as con:
+                old.to_sql("player_data_1d",con,index=False)
+            def fake_get(url, token):
+                if url.endswith("/matchdays"):
+                    return {"it":[]}
+                self.assertTrue(url.endswith("/players/2"))
+                return {"i":"2","tid":"1","tn":"Club","fn":"New","ln":"Player","pos":3,"mv":400}
+            market = [{"date":str(earlier),"mv":300},{"date":str(day),"mv":400}]
+            perf = [{"date":str(earlier),"md":str(earlier),"p":90,"mp":90,
+                     "ppm":1,"t1":"1","t2":"2","t1g":1,"t2g":0,"won":1,"k":[]}]
+            with patch.object(targeted,"DB",db), patch.object(targeted,"get_json_with_token",side_effect=fake_get), patch.object(targeted,"get_player_market_value",return_value=market), patch.object(targeted,"get_player_performance",return_value=perf):
+                combined, valid, live = targeted.refresh_relevant("mock", {"2"}, old)
+            self.assertEqual(valid,{"2"})
+            self.assertEqual(set(combined.player_id),{"2","999"})
+            with sqlite3.connect(db) as con:
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM player_data_1d WHERE player_id='999'").fetchone()[0],1)
+
 if __name__ == "__main__":
     unittest.main()
