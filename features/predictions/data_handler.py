@@ -147,8 +147,12 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
                 return merged_df
 
             # Use ThreadPoolExecutor to parallelize player fetching
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                comp_dfs = list(executor.map(process_player, players))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+                comp_dfs = []
+                for i, frame in enumerate(executor.map(process_player, players), 1):
+                    comp_dfs.append(frame)
+                    if i % 25 == 0 or i == len(players):
+                        print(f'Maintenance refresh: {i}/{len(players)}', flush=True)
             
             comp_final_df = pd.concat(
                 [df.dropna(how="all", axis=1) for df in comp_dfs if df is not None and not df.empty],
