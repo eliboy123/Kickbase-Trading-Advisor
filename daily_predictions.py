@@ -18,13 +18,16 @@ import os, pandas as pd
 # Load environment variables from .env file
 load_dotenv()
 from kickbase_api.config import enable_analysis_cache
-from features.predictions.opponents import opponent_inventory, opponent_summary, trade_matches, compare_and_store_snapshot
+from features.predictions.opponents import opponent_inventory, opponent_summary, trade_matches, compare_and_store_snapshot, fetch_opponent_rosters
+from features.predictions.targeted import relevant_ids, training_snapshot, refresh_relevant, market_date
+from kickbase_api.user import get_players_in_squad
+from kickbase_api.config import BASE_URL, get_json_with_token
 enable_analysis_cache()
 import argparse
 parser = argparse.ArgumentParser()
-parser.add_argument('--mode', choices=['auto', 'quick', 'full', 'opponents'], default=os.getenv('KICK_ANALYSIS_MODE', 'auto'))
+parser.add_argument('--mode', choices=['auto', 'quick', 'full', 'opponents', 'maintenance', 'roster-check'], default=os.getenv('KICK_ANALYSIS_MODE', 'auto'))
 mode = parser.parse_args().mode
-if mode == 'full':
+if mode == 'maintenance':
     os.environ['KICK_FORCE_RELOAD'] = '1'
 print(f'Analysis mode: {mode}') 
 
@@ -81,32 +84,55 @@ print("\nLogged in to Kickbase.")
 # Get league ID
 league_id = get_league_id(token, league_name)
 
+# Discover actual current membership before any historical requests.
+opponent_snapshot = fetch_opponent_rosters(token, league_id)
+print("\n=== LIVE OPPONENT ROSTER CHECK ===")
+display(opponent_snapshot[1])
+if mode == "roster-check":
+    if opponent_snapshot[1].empty or not opponent_snapshot[1]["status"].eq("OK").all():
+        raise SystemExit("Opponent roster check incomplete")
+    raise SystemExit(0)
+own_records = get_players_in_squad(token, league_id)["it"]
+market_records = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/market", token)["it"]
+ids = relevant_ids(own_records, market_records, opponent_snapshot[0])
+
+
 # Calculate (estimated) budgets of all managers in the league
 manager_budgets_df = calc_manager_budgets(token, league_id, league_start_date, start_budget)
 print("\n=== Manager Budgets ===")
 display(manager_budgets_df)
 
-# Data handling
+# Historical training data is frozen independently from daily league refreshes.
 create_player_data_table()
-reload_data = check_if_data_reload_needed()
-if reload_data and mode in ('quick', 'opponents'):
-    raise SystemExit('Historical data stale or missing. Start a full or automatic analysis first.')
-save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, reload_data)
-player_df = load_player_data_from_db()
-print("\nData loaded from database.")
+if mode == "maintenance":
+    save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, True)
+training_df = training_snapshot(reset=(mode == "maintenance"))
+if training_df.empty:
+    raise SystemExit("Training database missing. Run explicit maintenance once.")
+player_df, valid_ids, live_values = refresh_relevant(
+    token, ids, load_player_data_from_db(), force=(mode == "full"))
+print("Data loaded from database.")
 
-# Preprocess the data and spit the data
-proc_player_df, today_df = preprocess_player_data(player_df)
+# Use a fixed training cutoff so the unchanged snapshot reuses its model.
+training_date = pd.to_datetime(training_df.loc[training_df["mv"].notna(), "date"]).max().date()
+proc_player_df, _ = preprocess_player_data(training_df, as_of=training_date)
 X_train, X_test, y_train, y_test = split_data(proc_player_df, features, target)
-print("\nData preprocessed.")
-
-# Train and evaluate the model
+print("Data preprocessed.")
 model = train_model_cached(X_train, y_train)
 signs_percent, rmse, mae, r2 = evaluate_model(model, X_test, y_test)
-print(f"\nModel evaluation:\nSigns correct: {signs_percent:.2f}%\nRMSE: {rmse:.2f}\nMAE: {mae:.2f}\nR2: {r2:.2f}")
+print(f"Model evaluation: Signs correct={signs_percent:.2f}%, RMSE={rmse:.2f}, MAE={mae:.2f}, R2={r2:.2f}")
 
-# Make live data predictions
-live_predictions_df = live_data_predictions(today_df, model, features)
+# Preserve the original feature context, but predict only current relevant players
+# with verified, dated market history; never label a stale estimate as new.
+_, today_df = preprocess_player_data(player_df, as_of=market_date())
+today_df = today_df[today_df["player_id"].astype(str).isin(valid_ids)]
+today_df = today_df.sort_values("date").drop_duplicates("player_id", keep="last")
+if today_df.empty:
+    live_predictions_df = pd.DataFrame(columns=["player_id","first_name","last_name","position","team_name","date","mv_change_1d","mv_trend_1d","mv","predicted_mv_target"])
+else:
+    live_predictions_df = live_data_predictions(today_df, model, features)
+live_predictions_df["player_id"] = live_predictions_df["player_id"].astype(str)
+print(f"Current league forecasts: {len(live_predictions_df)}/{len(ids)}")
 
 # Recent playing-time heuristic, not the official starting-XI probability.
 start_estimates = estimate_start_11_from_minutes(player_df)
@@ -361,7 +387,7 @@ print("Points are based on completed matchdays in the cached performance data, n
 try:
     opponent_df, opponent_coverage = opponent_inventory(
         token, league_id, live_predictions_df, start_estimates, point_stats,
-        detailed_status=(mode == "opponents"))
+        detailed_status=True, snapshot=opponent_snapshot)
     print("\n=== OPPONENT ROSTER COVERAGE ===")
     display(opponent_coverage)
     print("\n=== OPPONENT SQUADS ===")
