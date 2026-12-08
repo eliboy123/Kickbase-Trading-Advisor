@@ -15,6 +15,7 @@ class RequestTests(unittest.TestCase):
         config._cache.clear()
         config._next = 0
         config._blocked = False
+        config._waited = 0
         config._cache_enabled = False
 
     def tearDown(self):
@@ -63,6 +64,23 @@ class HistoricalCacheTests(unittest.TestCase):
                     self.assertTrue(data_handler.check_if_data_reload_needed())
             finally:
                 os.chdir(old)
+
+class OpponentTests(unittest.TestCase):
+    def test_inventory_preserves_unpredicted_player_and_missing_status(self):
+        import pandas as pd
+        from features.predictions import opponents
+        predictions = pd.DataFrame([dict(player_id="1", last_name="One", team_name="T",
+            position=2, mv=100, date="2026-12-01", mv_change_1d=1, predicted_mv_target=2)])
+        starts = pd.DataFrame([dict(player_id="1", start_11_est_pct=80, observed_games=5)])
+        points = pd.DataFrame([dict(player_id="1", season_avg_points=90, last5_avg_points=100, last5_games_recorded=5)])
+        payload = {"it":[{"i":"1","mv":200},{"i":"2","ln":"Two","pos":4,"mv":300}]}
+        with patch.object(opponents,"get_username",return_value="Me"), patch.object(opponents,"get_managers",return_value=[("Me","a"),("Other","b")]), patch.object(opponents,"get_json_with_token",return_value=payload):
+            roster, coverage = opponents.opponent_inventory("mock","league",predictions,starts,points)
+        self.assertEqual(len(roster),2)
+        self.assertEqual(coverage.iloc[0]["status"],"OK")
+        self.assertEqual(roster.loc[roster.player_id=="1","mv"].iloc[0],200)
+        self.assertTrue(roster.loc[roster.player_id=="2","predicted_mv_target"].isna().all())
+        self.assertTrue(roster["availability_status"].eq("Unbekannt").all())
 
 if __name__ == "__main__":
     unittest.main()
