@@ -6,7 +6,6 @@ from kickbase_api.user import login
 from features.notifier import send_mail
 from features.predictions.data_handler import (
     create_player_data_table,
-    check_if_data_reload_needed,
     save_player_data_to_db,
     load_player_data_from_db,
 )
@@ -125,7 +124,7 @@ print(f"Model evaluation: Signs correct={signs_percent:.2f}%, RMSE={rmse:.2f}, M
 # Preserve the original feature context, but predict only current relevant players
 # with verified, dated market history; never label a stale estimate as new.
 _, today_df = preprocess_player_data(player_df, as_of=market_date())
-today_df = today_df[today_df["player_id"].astype(str).isin(valid_ids)]
+today_df = today_df[today_df["player_id"].astype(str).isin(valid_ids) & today_df["mv"].notna()].copy()
 today_df = today_df.sort_values("date").drop_duplicates("player_id", keep="last")
 if today_df.empty:
     live_predictions_df = pd.DataFrame(columns=["player_id","first_name","last_name","position","team_name","date","mv_change_1d","mv_trend_1d","mv","predicted_mv_target"])
@@ -133,12 +132,14 @@ else:
     live_predictions_df = live_data_predictions(today_df, model, features)
 live_predictions_df["player_id"] = live_predictions_df["player_id"].astype(str)
 print(f"Current league forecasts: {len(live_predictions_df)}/{len(ids)}")
+if len(live_predictions_df) < len(ids):
+    print("Forecasts missing for players without verified current market history; never substitute stale forecasts.")
 
 # Recent playing-time heuristic, not the official starting-XI probability.
 start_estimates = estimate_start_11_from_minutes(player_df)
 point_stats = calculate_kickbase_points(player_df)
 
-print("\\nStart XI estimate: share of last completed matches with 60+ minutes (proxy only).")
+print("\nStart XI estimate: share of last completed matches with 60+ minutes (proxy only).")
 
 # Unfiltered live market inventory: shows ALL Kickbase offers, even if
 # their model forecast is negative or unavailable.
