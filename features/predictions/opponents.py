@@ -3,6 +3,7 @@ import pandas as pd
 from kickbase_api.config import BASE_URL, get_json_with_token
 from kickbase_api.manager import get_managers
 from kickbase_api.user import get_username
+from features.predictions.availability import decode_status
 
 def opponent_inventory(token, league_id, predictions, start_estimates, point_stats):
     own = get_username(token)
@@ -24,7 +25,9 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
                 rows.append(dict(manager=name, player_id=str(p["i"]),
                                  live_name=p.get("ln"), live_team=p.get("tn"),
                                  live_position=p.get("pos"), live_mv=p.get("mv"),
-                                 live_start_probability=p.get("prob")))
+                                 live_start_probability=p.get("prob"),
+                                 availability_status=decode_status(p.get("st")),
+                                 availability_note=p.get("stxt"))))
             coverage.append(dict(manager=name, roster_count=len(items), status="OK"))
         except Exception as exc:
             coverage.append(dict(manager=name, roster_count=None,
@@ -53,3 +56,59 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
     roster["mv_source"] = roster["live_mv"].notna().map({True:"live", False:"historical"})
     roster["mv"] = pd.to_numeric(roster["mv"], errors="coerce")
     return roster.drop(columns=["live_name","live_team","live_position","live_mv"]), coverage
+
+def opponent_summary(roster, budgets):
+    """Descriptive roster strength proxy (not a calibrated win probability)."""
+    rows = []
+    for manager, group in roster.groupby("manager"):
+        pos = pd.to_numeric(group["position"], errors="coerce")
+        points = pd.to_numeric(group["last5_avg_points"], errors="coerce")
+        minutes = pd.to_numeric(group["start_11_est_pct"], errors="coerce")
+        known = group["availability_status"].ne("Unbekannt") & ~group["availability_status"].str.contains("Unbekannter", na=False)
+        unavailable = known & group["availability_status"].ne("Kein Ausfall gemeldet")
+        # Score only when the roster has sufficient historical observations.
+        # 150 points/game is an explicit heuristic benchmark, not a league maximum.
+        playable = points[~unavailable].dropna().nlargest(11)
+        score = None
+        if len(playable) == 11 and minutes.notna().mean() >= 0.8:
+            score = round(100 * (0.65 * min(1, max(0, playable.mean()/150))
+                                + 0.35 * min(1, max(0, minutes[~unavailable].nlargest(11).mean()/100))))
+        # Depth targets for a 4-4-2 plus one backup per outfield position.
+        targets = {1:1, 2:5, 3:5, 4:3}
+        counts = {k:int((pos == k).sum()) for k in targets}
+        needs = [label for k,label in ((1,"TW"),(2,"ABW"),(3,"MF"),(4,"ST"))
+                 if counts[k] < targets[k]]
+        budget = budgets.loc[budgets["User"] == manager, "Available Budget"]
+        rows.append(dict(manager=manager, squad_size=len(group),
+                         roster_mv_sum=group["mv"].sum(min_count=1),
+                         mv_coverage=int(group["mv"].notna().sum()),
+                         forecast_daily_change_sum=group["predicted_mv_target"].sum(min_count=1),
+                         forecast_coverage=int(group["predicted_mv_target"].notna().sum()),
+                         status_unknown=int((~known).sum()),
+                         status_flagged=int(unavailable.sum()),
+                         avg_last5=points.mean(), strength_proxy_100=score,
+                         depth_need=" / ".join(needs) if pos.notna().all() else "Unknown: positions missing",
+                         available_budget_est=budget.iloc[0] if not budget.empty else None))
+    return pd.DataFrame(rows)
+
+
+def trade_matches(own, summary, roster):
+    """Possible partners from positional depth only; not confirmed willingness."""
+    result = []
+    labels = {1:"TW",2:"ABW",3:"MF",4:"ST"}
+    for p in own.to_dict("records"):
+        pos = pd.to_numeric(p.get("position"), errors="coerce")
+        label = labels.get(pos)
+        if not label:
+            continue
+        for manager in summary.to_dict("records"):
+            if label not in manager["depth_need"].split(" / "):
+                continue
+            budget = manager["available_budget_est"]
+            mv = pd.to_numeric(p.get("mv"), errors="coerce")
+            if pd.notna(budget) and pd.notna(mv) and budget >= mv:
+                result.append(dict(player=p["last_name"], player_id=p["player_id"],
+                                   position=label, possible_partner=manager["manager"],
+                                   market_value=mv, available_budget_est=budget,
+                                   reason="Position depth below heuristic target"))
+    return pd.DataFrame(result)
