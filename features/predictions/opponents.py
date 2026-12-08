@@ -5,38 +5,117 @@ from kickbase_api.manager import get_managers
 from kickbase_api.user import get_username
 from features.predictions.availability import get_current_availability
 
-def opponent_inventory(token, league_id, predictions, start_estimates, point_stats, detailed_status=False):
+def parse_squad(payload):
+    """Recognize player records by ID AND player-specific fields; reject ambiguous lists."""
+    def scan(value, depth=0):
+        if depth > 3:
+            return []
+        if isinstance(value, list):
+            if value and all(isinstance(p, dict) and
+                str(p.get("pi", p.get("i", p.get("id", "")))).isdigit() and
+                any(k in p for k in ("pos", "mv", "ln", "n", "playerName"))
+                for p in value):
+                return [value]
+            return []
+        if isinstance(value, dict):
+            found = []
+            for key, child in value.items():
+                if key in ("it", "pl", "players", "squad", "items", "data", "team", "p"):
+                    found.extend(scan(child, depth + 1))
+            return found
+        return []
+    found = scan(payload)
+    if len(found) != 1:
+        keys = sorted(str(k) for k in payload) if isinstance(payload, dict) else []
+        shapes = []
+        if isinstance(payload, dict):
+            for k, v in payload.items():
+                if isinstance(v, list) and v and isinstance(v[0], dict):
+                    shapes.append(f"{k}:{sorted(v[0].keys())}")
+                elif isinstance(v, dict):
+                    shapes.append(f"{k}:{sorted(v.keys())}")
+        raise ValueError(f"Unknown squad schema; keys={keys}; child keys={shapes}")
+    records = []
+    for p in found[0]:
+        pid = str(p.get("pi", p.get("i", p.get("id"))))
+        records.append(dict(player_id=pid, live_name=p.get("ln", p.get("n", p.get("playerName"))),
+                            live_team=p.get("tn"), live_position=p.get("pos"), live_mv=p.get("mv"),
+                            live_start_probability=p.get("prob")))
+    if len({p["player_id"] for p in records}) != len(records):
+        raise ValueError("Duplicate roster IDs")
+    return records
+
+
+def fetch_opponent_rosters(token, league_id):
+    from kickbase_api.others import get_all_teams
+    from kickbase_api.user import get_players_in_squad
     own = get_username(token)
-    rows, coverage = [], []
-    blocked = False
-    for name, mid in get_managers(token, league_id):
-        if name == own:
-            continue
-        if blocked:
-            coverage.append(dict(manager=name, roster_count=None, status="Skipped: rate limit"))
-            continue
+    managers = [(n, str(i)) for n, i in get_managers(token, league_id)]
+    opponents = {n:i for n,i in managers if n != own}
+    rosters, errors = {}, {}
+    for name, mid in opponents.items():
         try:
-            payload = get_json_with_token(
-                f"{BASE_URL}/leagues/{league_id}/managers/{mid}/squad", token)
-            items = payload.get("it") if isinstance(payload, dict) else None
-            if not isinstance(items, list) or any(
-                not isinstance(p, dict) or p.get("i") is None for p in items
-            ):
-                raise ValueError("Unverified squad response schema")
-            if len({str(p["i"]) for p in items}) != len(items):
-                raise ValueError("Duplicate roster IDs")
-            for p in items:
-                rows.append(dict(manager=name, player_id=str(p["i"]),
-                                 live_name=p.get("ln"), live_team=p.get("tn"),
-                                 live_position=p.get("pos"), live_mv=p.get("mv"),
-                                 live_start_probability=p.get("prob")))
-            coverage.append(dict(manager=name, roster_count=len(items), status="OK"))
+            payload = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/managers/{mid}/squad", token)
+            rosters[name] = parse_squad(payload)
         except Exception as exc:
-            coverage.append(dict(manager=name, roster_count=None,
-                                 status=f"Unavailable: {type(exc).__name__}"))
-            if "rate limit" in str(exc).lower() or "cooldown" in str(exc).lower():
-                blocked = True
-    coverage = pd.DataFrame(coverage)
+            errors[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            print(f"Opponent roster {name}: {errors[name]}", flush=True)
+    missing = set(opponents) - rosters.keys()
+    if missing:
+        # League-scoped club profiles may expose owner names/IDs. Validate against
+        # our authoritative squad before relying on them; never scan all individual players.
+        try:
+            teams = get_all_teams(token, 1)
+            owner_by_id = {i:n for n,i in managers}
+            known = {n for n,_ in managers}
+            by_owner = {n:[] for n in known}
+            for team in teams:
+                tid = team["team_id"]
+                payload = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/teams/{tid}/teamprofile", token)
+                items = payload.get("it")
+                if not isinstance(items, list):
+                    raise ValueError("Club profile missing player list")
+                for p in items:
+                    if not isinstance(p, dict):
+                        raise ValueError("Invalid club record")
+                    name = p.get("onm")
+                    owner_id = p.get("oui")
+                    mapped = owner_by_id.get(str(owner_id))
+                    if name in known and mapped and name != mapped:
+                        raise ValueError("Conflicting ownership fields")
+                    owner = mapped or (name if name in known else None)
+                    if owner:
+                        record = dict(p)
+                        record.setdefault("tn", team.get("team_name"))
+                        by_owner[owner].extend(parse_squad([record]))
+            own_ids = {str(p["i"]) for p in get_players_in_squad(token, league_id)["it"]}
+            inferred = {p["player_id"] for p in by_owner.get(own, [])}
+            if not own_ids or inferred != own_ids:
+                raise ValueError("Club ownership fallback failed own-squad cross-check")
+            for name in missing:
+                group = by_owner[name]
+                if group and len({p["player_id"] for p in group}) == len(group):
+                    rosters[name] = group
+                    errors.pop(name, None)
+        except Exception as exc:
+            print(f"Club roster fallback unavailable: {type(exc).__name__}: {str(exc) if isinstance(exc, ValueError) else ''}", flush=True)
+    rows, coverage = [], []
+    own_ids = {str(p["i"]) for p in get_players_in_squad(token, league_id)["it"]}
+    seen = set(own_ids)
+    for name in opponents:
+        group = rosters.get(name)
+        ids = {p["player_id"] for p in group} if group else set()
+        if not group or seen.intersection(ids):
+            coverage.append(dict(manager=name, roster_count=None, status="Unavailable", detail=errors.get(name,"Missing or conflicting roster")))
+            continue
+        seen.update(ids)
+        rows.extend(dict(manager=name, **p) for p in group)
+        coverage.append(dict(manager=name, roster_count=len(group), status="OK", detail=None))
+    return rows, pd.DataFrame(coverage)
+
+
+def opponent_inventory(token, league_id, predictions, start_estimates, point_stats, detailed_status=False, snapshot=None):
+    rows, coverage = snapshot if snapshot is not None else fetch_opponent_rosters(token, league_id)
     if not rows:
         return pd.DataFrame(), coverage
     roster = pd.DataFrame(rows)
