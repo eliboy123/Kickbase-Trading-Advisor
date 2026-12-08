@@ -59,13 +59,15 @@ def fetch_opponent_rosters(token, league_id):
     own = get_username(token)
     managers = [(n, str(i)) for n, i in get_managers(token, league_id)]
     opponents = {n:i for n,i in managers if n != own}
-    rosters, errors = {}, {}
+    rosters, errors, unverified = {}, {}, set()
     for name, mid in opponents.items():
         try:
             payload = get_json_with_token(f"{BASE_URL}/leagues/{league_id}/managers/{mid}/squad", token)
             if isinstance(payload, dict) and payload.get("u") is not None and str(payload["u"]) != mid:
                 raise ValueError("Manager identity mismatch")
             rosters[name] = parse_squad(payload)
+            if not isinstance(payload, dict) or payload.get('nps') is None:
+                unverified.add(name)
         except Exception as exc:
             errors[name] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             print(f"Opponent roster {name}: {errors[name]}", flush=True)
@@ -105,6 +107,7 @@ def fetch_opponent_rosters(token, league_id):
                 group = by_owner[name]
                 if group and len({p["player_id"] for p in group}) == len(group):
                     rosters[name] = group
+                    unverified.add(name)
                     errors.pop(name, None)
         except Exception as exc:
             print(f"Club roster fallback unavailable: {type(exc).__name__}: {str(exc) if isinstance(exc, ValueError) else ''}", flush=True)
@@ -119,7 +122,7 @@ def fetch_opponent_rosters(token, league_id):
             continue
         seen.update(ids)
         rows.extend(dict(manager=name, **p) for p in group)
-        coverage.append(dict(manager=name, roster_count=len(group), status="OK", detail=None))
+        coverage.append(dict(manager=name, roster_count=len(group), status="Unverified count" if name in unverified else "OK", detail=None))
     return rows, pd.DataFrame(coverage)
 
 
@@ -143,6 +146,8 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
     for field, live in (("last_name", "live_name"), ("team_name", "live_team"),
                         ("position", "live_position"), ("mv", "live_mv")):
         roster[field] = roster[live].combine_first(roster[field])
+    # The model history is checked in targeted.refresh_relevant. Keep the
+    # source explicit when opponent records omit the live market value.
     roster["mv_source"] = roster["live_mv"].notna().map({True:"live", False:"historical"})
     roster["mv"] = pd.to_numeric(roster["mv"], errors="coerce")
     # For missing names/teams and current market values, reuse already fetched
