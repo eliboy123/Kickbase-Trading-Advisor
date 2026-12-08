@@ -61,7 +61,7 @@ class FixtureTests(unittest.TestCase):
 
     def test_report_for_relevant_players_only(self):
         table={"it":[{"tid":"1","tn":"Bayern","cpl":1},{"tid":"2","tn":"Mainz","cpl":2}]}
-        matches={"it":[{"it":[match(i,-i,"1","2",2,2,1) for i in range(1,6)]
+        matches={"it":[{"it":[match(i,-i,"1","2",2,3,1) for i in range(1,6)]
                     +[match(i,7*(i-5),"1","2") for i in range(6,9)]}]}
         def get(url,token):
             if url.endswith("/table"):return table
