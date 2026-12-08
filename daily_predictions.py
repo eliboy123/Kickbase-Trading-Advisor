@@ -1,6 +1,6 @@
 from features.predictions.predictions import live_data_predictions, join_current_market, join_current_squad, estimate_start_11_from_minutes, calculate_kickbase_points, full_market_inventory, personal_transfer_inventory
 from features.predictions.preprocessing import preprocess_player_data, split_data
-from features.predictions.modeling import train_model, evaluate_model
+from features.predictions.modeling import train_model_cached, evaluate_model
 from kickbase_api.league import get_league_id
 from kickbase_api.user import login
 from features.notifier import send_mail
@@ -18,8 +18,15 @@ import os, pandas as pd
 # Load environment variables from .env file
 load_dotenv()
 from kickbase_api.config import enable_analysis_cache
-from features.predictions.opponents import opponent_inventory
-enable_analysis_cache() 
+from features.predictions.opponents import opponent_inventory, opponent_summary, trade_matches
+enable_analysis_cache()
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument('--mode', choices=['auto', 'quick', 'full', 'opponents'], default=os.getenv('KICK_ANALYSIS_MODE', 'auto'))
+mode = parser.parse_args().mode
+if mode == 'full':
+    os.environ['KICK_FORCE_RELOAD'] = '1'
+print(f'Analysis mode: {mode}') 
 
 # ----------------- Notes & TODOs -----------------
 
@@ -82,6 +89,8 @@ display(manager_budgets_df)
 # Data handling
 create_player_data_table()
 reload_data = check_if_data_reload_needed()
+if reload_data and mode in ('quick', 'opponents'):
+    raise SystemExit('Historical data stale or missing. Start a full or automatic analysis first.')
 save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_values, reload_data)
 player_df = load_player_data_from_db()
 print("\nData loaded from database.")
@@ -92,7 +101,7 @@ X_train, X_test, y_train, y_test = split_data(proc_player_df, features, target)
 print("\nData preprocessed.")
 
 # Train and evaluate the model
-model = train_model(X_train, y_train)
+model = train_model_cached(X_train, y_train)
 signs_percent, rmse, mae, r2 = evaluate_model(model, X_test, y_test)
 print(f"\nModel evaluation:\nSigns correct: {signs_percent:.2f}%\nRMSE: {rmse:.2f}\nMAE: {mae:.2f}\nR2: {r2:.2f}")
 
@@ -102,20 +111,6 @@ live_predictions_df = live_data_predictions(today_df, model, features)
 # Recent playing-time heuristic, not the official starting-XI probability.
 start_estimates = estimate_start_11_from_minutes(player_df)
 point_stats = calculate_kickbase_points(player_df)
-
-# Read-only opponent data; a failed optional endpoint must not hide own roster.
-try:
-    opponent_df, opponent_coverage = opponent_inventory(
-        token, league_id, live_predictions_df, start_estimates, point_stats)
-    print("\n=== OPPONENT ROSTER COVERAGE ===")
-    display(opponent_coverage)
-    print("\n=== OPPONENT SQUADS ===")
-    display(opponent_df)
-    if not opponent_df.empty:
-        print("\n=== OPPONENT POSITION COUNTS ===")
-        display(opponent_df.groupby(["manager", "position"], dropna=False).size().unstack(fill_value=0))
-except Exception as exc:
-    print(f"Opponent analysis unavailable: {type(exc).__name__}")
 
 print("\\nStart XI estimate: share of last completed matches with 60+ minutes (proxy only).")
 
@@ -361,6 +356,27 @@ display(low_points_df[[
     "season_games_recorded", "start_11_est_pct"
 ]])
 print("Points are based on completed matchdays in the cached performance data, not live official totals.")
+
+# Opponent requests run last: own live market, bids and roster have priority.
+try:
+    opponent_df, opponent_coverage = opponent_inventory(
+        token, league_id, live_predictions_df, start_estimates, point_stats,
+        detailed_status=(mode == "opponents"))
+    print("\n=== OPPONENT ROSTER COVERAGE ===")
+    display(opponent_coverage)
+    print("\n=== OPPONENT SQUADS ===")
+    display(opponent_df)
+    if not opponent_df.empty:
+        print("\n=== OPPONENT POSITION COUNTS ===")
+        display(opponent_df.groupby(["manager", "position"], dropna=False).size().unstack(fill_value=0))
+        summary = opponent_summary(opponent_df, manager_budgets_df)
+        print("\n=== OPPONENT SUMMARY ===")
+        display(summary)
+        print("Strength proxy and depth targets are heuristics, not confirmed lineups. Unknown status is not fitness.")
+        print("\n=== POSSIBLE P2P PARTNERS ===")
+        display(trade_matches(squad_recommendations_df, summary, opponent_df))
+except Exception as exc:
+    print(f"Opponent analysis unavailable: {type(exc).__name__}")
 
 # Send email with recommendations
 send_mail(manager_budgets_df, market_recommendations_df, squad_recommendations_df, email)
