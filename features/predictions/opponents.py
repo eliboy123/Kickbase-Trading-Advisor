@@ -8,8 +8,12 @@ from features.predictions.availability import get_current_availability
 def opponent_inventory(token, league_id, predictions, start_estimates, point_stats, detailed_status=False):
     own = get_username(token)
     rows, coverage = [], []
+    blocked = False
     for name, mid in get_managers(token, league_id):
         if name == own:
+            continue
+        if blocked:
+            coverage.append(dict(manager=name, roster_count=None, status="Skipped: rate limit"))
             continue
         try:
             payload = get_json_with_token(
@@ -25,14 +29,13 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
                 rows.append(dict(manager=name, player_id=str(p["i"]),
                                  live_name=p.get("ln"), live_team=p.get("tn"),
                                  live_position=p.get("pos"), live_mv=p.get("mv"),
-                                 live_start_probability=p.get("prob"),
-                                 )))
+                                 live_start_probability=p.get("prob")))
             coverage.append(dict(manager=name, roster_count=len(items), status="OK"))
         except Exception as exc:
             coverage.append(dict(manager=name, roster_count=None,
                                  status=f"Unavailable: {type(exc).__name__}"))
             if "rate limit" in str(exc).lower() or "cooldown" in str(exc).lower():
-                break
+                blocked = True
     coverage = pd.DataFrame(coverage)
     if not rows:
         return pd.DataFrame(), coverage
