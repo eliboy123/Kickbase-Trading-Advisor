@@ -310,3 +310,55 @@ def report(token, ids, now=None):
                 row.update(fixture_rank_best=min(ranks),fixture_rank_worst=max(ranks),
                            fixture_top_share_pct=100*ranks.count(1)/len(ranks))
     return pd.DataFrame(details),pd.DataFrame(summaries)
+
+
+PLAYER_WEIGHTS=(20,20,20,15,15,10)
+
+def player_scores(summary, own, market, opponents, points, starts, predictions, live_values):
+    """Combine the approved six criteria; transparent scaling, not learned weights."""
+    def keyed(frame):
+        if frame is None or frame.empty:
+            return {}
+        return {str(p["player_id"]):p for p in frame.to_dict("records")}
+    own_map,market_map,opp_map=map(keyed,(own,market,opponents))
+    points_map,start_map,pred_map=map(keyed,(points,starts,predictions))
+    result=[]
+    for row in summary.to_dict("records"):
+        pid=str(row["player_id"])
+        roster=own_map.get(pid) or opp_map.get(pid) or market_map.get(pid) or {}
+        pt=points_map.get(pid,{})
+        last5=num(pt.get("last5_avg_points"))
+        season=num(pt.get("season_avg_points"))
+        start=num(start_map.get(pid,{}).get("start_11_est_pct"))
+        mv=num(live_values.get(pid))
+        daily=num(pred_map.get(pid,{}).get("predicted_mv_target"))
+        daily_pct=100*daily/mv if daily is not None and mv and mv>0 else None
+        # The score uses live MV, never a listing price or stale value.
+        # 150 points/game and 10 points/game per EUR million are explicit
+        # heuristic benchmarks; 3% daily change maps to 100, -3% to 0.
+        ppm=last5/(mv/1e6) if last5 is not None and mv and mv>0 else None
+        inputs=[clamp(last5/150*100) if last5 is not None else None,
+                clamp(start) if start is not None else None,
+                num(row["fixture_standard"]),
+                clamp(50+50*daily_pct/3) if daily_pct is not None else None,
+                clamp(ppm/10*100) if ppm is not None else None,
+                clamp(season/150*100) if season is not None else None]
+        coverage=sum(w for v,w in zip(inputs,PLAYER_WEIGHTS) if v is not None)
+        complete=coverage==100 and bool(row["full_criteria"])
+        def combined(fixture):
+            v=inputs.copy()
+            v[2]=num(fixture)
+            return weighted(v,PLAYER_WEIGHTS)
+        result.append(dict(player_id=pid,player=row["player"],team=row["team"],position=row["position"],
+            own_squad=pid in own_map,on_market=pid in market_map,
+            opponent_manager=opp_map.get(pid,{}).get("manager"),
+            availability_status=roster.get("availability_status","Unbekannt"),
+            live_mv=mv,last5_avg=last5,season_avg=season,start_60min_pct=start,daily_mv_pct=daily_pct,
+            last5_points_per_million=ppm,
+            points_score=inputs[0],start_score=inputs[1],fixture_score=inputs[2],
+            mv_score=inputs[3],value_score=inputs[4],season_score=inputs[5],
+            criterion_weight_coverage=coverage,full_criteria=complete,
+            player_standard=combined(row["fixture_standard"]),
+            player_min=combined(row["fixture_min"]),player_mean=combined(row["fixture_mean"]),
+            player_max=combined(row["fixture_max"])))
+    return pd.DataFrame(result)
