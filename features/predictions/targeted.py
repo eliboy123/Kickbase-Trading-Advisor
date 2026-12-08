@@ -6,7 +6,6 @@ import sqlite3
 import pandas as pd
 from kickbase_api.config import BASE_URL, get_json_with_token
 from kickbase_api.player import get_player_market_value, get_player_performance
-from kickbase_api.others import get_matchdays
 
 DB = "player_data_total.db"
 
@@ -33,18 +32,33 @@ def refresh_relevant(token, ids, old, force=False):
         old["player_id"] = old["player_id"].astype(str)
         for col in ("date","md"):
             old[col] = pd.to_datetime(old[col], format="mixed", errors="coerce").dt.strftime("%Y-%m-%d")
+        for col in ("team_id","t1","t2"):
+            if col in old:
+                old[col] = old[col].map(lambda v: None if pd.isna(v) else str(v).removesuffix(".0"))
     if not ids:
         raise ValueError("No current league players; refusing to refresh")
     expected = market_date()
     now = datetime.now(ZoneInfo("Europe/Berlin"))
-    # Latest fully elapsed league matchday, with a conservative three-hour buffer.
+    # Matchday API exposes finished status and team IDs; update performance
+    # only for clubs that played a newly finished match, not all players daily.
+    markers = None
     try:
-        games = get_matchdays(token, 1)
-        completed = [datetime.fromisoformat(g["date"]) for g in games]
-        completed = [d for d in completed if d.tzinfo and d + timedelta(hours=3) <= now]
-        match_marker = max(completed).isoformat() if completed else "none"
+        games = get_json_with_token(f"{BASE_URL}/competitions/1/matchdays", token)
+        markers = {}
+        for day in games["it"]:
+            for match in day["it"]:
+                if match.get("st") != 2 or not match.get("dt"):
+                    continue
+                played = datetime.fromisoformat(match["dt"].replace("Z","+00:00"))
+                if not played.tzinfo or played > now:
+                    continue
+                for team in (match.get("t1"), match.get("t2")):
+                    if team is not None:
+                        key = str(team)
+                        if key not in markers or played > markers[key]:
+                            markers[key] = played
     except Exception:
-        match_marker = None
+        markers = None
     with sqlite3.connect(DB) as con:
         con.execute("CREATE TABLE IF NOT EXISTS league_refresh_meta (player_id TEXT PRIMARY KEY, match_marker TEXT, market_checked TEXT)")
         meta = {str(p):(m,c) for p,m,c in con.execute("SELECT player_id, match_marker, market_checked FROM league_refresh_meta")}
@@ -62,6 +76,8 @@ def refresh_relevant(token, ids, old, force=False):
         old_date = pd.to_datetime(prev_mv["date"].iloc[-1]).date() if not prev_mv.empty else None
         old_mv = prev_mv["mv"].iloc[-1] if not prev_mv.empty else None
         last_match, last_market = meta.get(pid, (None, None))
+        match = markers.get(str(detail.get("tid"))) if markers is not None else None
+        match_marker = match.isoformat() if match is not None else ("none" if markers is not None else None)
         # Bootstrap once from the previous complete refresh if its market history
         # dates are newer than the last elapsed matchday and performance exists.
         if pid not in meta and old_date is not None and match_marker not in (None,"none"):
@@ -134,6 +150,8 @@ def refresh_relevant(token, ids, old, force=False):
         combined["player_id"] = combined["player_id"].astype(str)
         for col in ("date","md"):
             combined[col] = pd.to_datetime(combined[col], format="mixed", errors="coerce").dt.strftime("%Y-%m-%d")
+        for col in ("team_id","t1","t2"):
+            combined[col] = combined[col].map(lambda v: None if pd.isna(v) else str(v).removesuffix(".0"))
         combined = combined.drop_duplicates(["player_id","date"], keep="last")
         with sqlite3.connect(DB) as con:
             combined.to_sql("league_refresh_stage", con, if_exists="replace", index=False)
