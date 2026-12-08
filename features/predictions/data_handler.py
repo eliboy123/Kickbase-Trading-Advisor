@@ -44,7 +44,6 @@ def create_player_data_table():
 def check_if_data_reload_needed():
     """Refresh once per market-value day; allow explicit manual refresh."""
     import os
-    from pathlib import Path
     if os.getenv("KICK_FORCE_RELOAD") == "1":
         print("Manual historical data refresh requested.")
         return True
@@ -72,18 +71,41 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
     """Fetch player data and save to SQLite database if reload_data is needed"""
 
     if reload_data:
+        # Save completed player requests to a local, resumable refresh cache.
+        # A failed run leaves the previous complete training table untouched.
+        import os
+        import json
+        from pathlib import Path
+        now = datetime.now(ZoneInfo('Europe/Berlin'))
+        cycle = now.date() if (now.hour, now.minute) >= (22, 15) else now.date() - timedelta(days=1)
+        account = __import__('hashlib').sha256(os.getenv('KICK_USER', '').encode()).hexdigest()[:16]
+        checkpoint = Path('runs') / '.history-cache' / account / str(cycle)
+        checkpoint.mkdir(parents=True, exist_ok=True, mode=0o700)
         all_competitions_dfs = []
 
         for competition_id in competition_ids:
             players = get_all_players(token, competition_id)
 
             def process_player(player_id):
-                player_info = get_player_info(token, competition_id, player_id)
-                player_team_id = player_info["team_id"]
+                key = checkpoint / f'{int(competition_id)}-{int(player_id)}-{int(last_mv_values)}-{int(last_pfm_values)}.json'
+                try:
+                    cached = json.loads(key.read_text())
+                except (OSError, ValueError):
+                    cached = None
+                if cached is None:
+                    player_info = get_player_info(token, competition_id, player_id)
+                    mv_rows = get_player_market_value(token, competition_id, player_id, last_mv_values)
+                    performance_rows = get_player_performance(token, competition_id, player_id, last_pfm_values, player_info['team_id'])
+                    cached = [player_info, mv_rows, performance_rows]
+                    tmp = key.with_suffix('.tmp')
+                    tmp.write_text(json.dumps(cached))
+                    os.replace(tmp, key)
+                player_info, mv_rows, performance_rows = cached
+                player_team_id = player_info['team_id']
                 player_df = pd.DataFrame([player_info])
 
                 # Market Value
-                mv_df = pd.DataFrame(get_player_market_value(token, competition_id, player_id, last_mv_values))
+                mv_df = pd.DataFrame(mv_rows)
                 if not mv_df.empty:
                     mv_df["date"] = pd.to_datetime(mv_df["date"])
                     mv_df = mv_df.sort_values("date")
@@ -96,7 +118,7 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
                 #    mv_df = pd.concat([mv_df, pd.DataFrame([last_row])], ignore_index=True)
 
                 # Performance
-                p_df = pd.DataFrame(get_player_performance(token, competition_id, player_id, last_pfm_values, player_team_id))
+                p_df = pd.DataFrame(performance_rows)
                 if not p_df.empty:
                     p_df["date"] = pd.to_datetime(p_df["date"])
                     p_df = p_df.sort_values("date")
@@ -145,7 +167,16 @@ def save_player_data_to_db(token, competition_ids, last_mv_values, last_pfm_valu
 
         # Save to SQLite
         with sqlite3.connect("player_data_total.db") as conn:
-            final_df.to_sql("player_data_1d", conn, if_exists="replace", index=False)
+            final_df.to_sql("player_data_1d_refresh", conn, if_exists="replace", index=False)
+            if final_df.empty or final_df["player_id"].nunique() < 100:
+                raise RuntimeError("Historical refresh incomplete; previous data retained")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DROP TABLE IF EXISTS player_data_1d")
+            conn.execute("ALTER TABLE player_data_1d_refresh RENAME TO player_data_1d")
+            conn.commit()
+        # Only discard checkpoints after successful database replacement.
+        import shutil
+        shutil.rmtree(checkpoint, ignore_errors=True)
 
 def load_player_data_from_db():
     """Load player data from SQLite database into a dataframe"""
