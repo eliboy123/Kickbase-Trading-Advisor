@@ -14,7 +14,8 @@ import requests
 from kickbase_api.config import BASE_URL, get_json_with_token
 from features.predictions.availability import decode_status
 
-CRITERIA = ("table", "injury", "form", "workload", "position")
+# Keep the position criterion distinct from the actual player position (1–4).
+CRITERIA = ("table", "injury", "form", "workload", "position_score")
 STANDARD = (30, 20, 20, 15, 15)
 RANGES = ((25,35),(15,25),(15,25),(10,20),(10,20))
 FIXTURE_WEIGHTS = (50,30,20)
