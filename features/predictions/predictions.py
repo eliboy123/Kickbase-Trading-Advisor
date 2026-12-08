@@ -144,6 +144,10 @@ def join_current_squad(token, league_id, today_df_results, start_estimates=None,
     predictions = predictions.sort_values("date").drop_duplicates("player_id", keep="last")
     squad = squad.merge(predictions, on="player_id", how="left", validate="many_to_one")
     squad = squad.rename(columns={"mv_change_1d": "mv_change_yesterday"})
+    model_mv = pd.to_numeric(squad["mv"], errors="coerce")
+    roster_mv = pd.to_numeric(squad["roster_mv"], errors="coerce")
+    mismatch = model_mv.notna() & roster_mv.notna() & model_mv.ne(roster_mv)
+    squad.loc[mismatch, "predicted_mv_target"] = np.nan
 
     # Use live roster market values where available; cached model values are fallback.
     for field in ("last_name", "team_name", "position", "mv"):
@@ -206,7 +210,10 @@ def join_current_market(token, league_id, today_df_results, start_estimates=None
     players_on_market = get_league_players_on_market(token, league_id)
 
     # players_on_market to DataFrame
-    market_df = pd.DataFrame(players_on_market)
+    market_df = pd.DataFrame(players_on_market, columns=["id","prob","exp","listing_price"])
+    market_df["id"] = market_df["id"].astype(str)
+    today_df_results = today_df_results.copy()
+    today_df_results["player_id"] = today_df_results["player_id"].astype(str)
 
     # Join market_df ("id") with today_df ("player_id")
     bid_df = (
@@ -220,7 +227,9 @@ def join_current_market(token, league_id, today_df_results, start_estimates=None
     # check if current sysdate + hours_to_exp is after the next 22:00
     now = datetime.now(ZoneInfo("Europe/Berlin"))
     next_22 = now.replace(hour=22, minute=0, second=0, microsecond=0)
-    diff = np.round((next_22 - now).total_seconds() / 3600, 2)
+    if next_22 <= now:
+        next_22 += timedelta(days=1)
+    diff = (next_22 - now).total_seconds() / 3600
 
     # If hours_to_exp < diff then it expires today
     bid_df["expiring_today"] = bid_df["hours_to_exp"] < diff
@@ -309,17 +318,20 @@ def full_market_inventory(token, league_id, predictions_df, start_estimates=None
 
     # Not every offered player has recent model data. Fetch missing metadata
     # individually, without changing any roster or transfer state.
-    for idx in inventory.index[inventory["last_name"].isna()]:
+    for idx in inventory.index:
         pid = inventory.at[idx, "player_id"]
         try:
             detail = get_json_with_token(
                 f"{BASE_URL}/competitions/1/players/{pid}", token
             )
-            inventory.at[idx, "last_name"] = detail.get("ln")
-            inventory.at[idx, "team_name"] = detail.get("tn")
-            inventory.at[idx, "position"] = detail.get("pos")
-            if pd.isna(inventory.at[idx, "mv"]):
-                inventory.at[idx, "mv"] = detail.get("mv")
+            for col, key in (("last_name","ln"),("team_name","tn"),("position","pos")):
+                if detail.get(key) is not None:
+                    inventory.at[idx, col] = detail[key]
+            current_mv = pd.to_numeric(detail.get("mv"), errors="coerce")
+            if pd.notna(current_mv):
+                if pd.notna(inventory.at[idx,"mv"]) and inventory.at[idx,"mv"] != current_mv:
+                    inventory.at[idx,"predicted_mv_target"] = np.nan
+                inventory.at[idx,"mv"] = current_mv
         except Exception as exc:
             print(f"Cannot retrieve details for offered player {pid}: {type(exc).__name__}")
         if pd.isna(inventory.at[idx, "last_name"]):
