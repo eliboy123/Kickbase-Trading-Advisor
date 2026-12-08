@@ -18,7 +18,7 @@ import os, pandas as pd
 # Load environment variables from .env file
 load_dotenv()
 from kickbase_api.config import enable_analysis_cache
-from features.predictions.opponents import opponent_inventory, opponent_summary, trade_matches
+from features.predictions.opponents import opponent_inventory, opponent_summary, trade_matches, compare_and_store_snapshot
 enable_analysis_cache()
 import argparse
 parser = argparse.ArgumentParser()
@@ -375,6 +375,8 @@ try:
         print("Strength proxy and depth targets are heuristics, not confirmed lineups. Unknown status is not fitness.")
         print("\n=== POSSIBLE P2P PARTNERS ===")
         display(trade_matches(squad_recommendations_df, summary, opponent_df))
+        print("\n=== OPPONENT CHANGES SINCE LAST COMPLETE SNAPSHOT ===")
+        display(compare_and_store_snapshot(league_id, opponent_df, opponent_coverage))
 except Exception as exc:
     print(f"Opponent analysis unavailable: {type(exc).__name__}")
 
