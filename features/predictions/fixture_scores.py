@@ -7,6 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from itertools import product
 import math
+import json
+from pathlib import Path
+import tempfile
+import time
 import re
 import unicodedata
 import pandas as pd
@@ -141,14 +145,69 @@ def canonical(name):
     n=normalize(name)
     return _ALIAS.get(n,n)
 
+ESPN_LIMIT = 1000
+ESPN_CACHE_TTL = 3600
+
+class ESPNTruncated(ValueError):
+    """The scoreboard response may omit events."""
+
+def _scoreboard_payload(league, dates):
+    # Public data only; never send Kickbase credentials or identifiers.
+    cache_dir = Path(tempfile.gettempdir()) / "kickbase-espn-scoreboard-v2"
+    cache_file = cache_dir / f"{league}-{dates}.json"
+    try:
+        if time.time() - cache_file.stat().st_mtime < ESPN_CACHE_TTL:
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("events"), list):
+                return payload
+    except (OSError, ValueError):
+        pass
+    for attempt in range(2):
+        try:
+            response = requests.get(f"{ESPN}/{league}/scoreboard",
+                                    params={"dates": dates, "limit": ESPN_LIMIT}, timeout=8)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+                raise ValueError(f"{league} dates={dates}: missing events array")
+            return payload
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            body = (exc.response.text or "")[:200] if exc.response is not None else ""
+            retry_after = exc.response.headers.get("Retry-After") if exc.response is not None else None
+            print(f"ESPN {league} dates={dates}: HTTP {status} {body}", flush=True)
+            if attempt or status not in (429, 500, 502, 503, 504):
+                raise
+            try:
+                delay = float(retry_after) if retry_after else 1.0
+            except ValueError:
+                raise exc
+            if not 0 <= delay <= 2:
+                raise
+            time.sleep(delay)
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt:
+                raise
+            time.sleep(1)
+
+def _cache_scoreboard(league, dates, payload):
+    try:
+        cache_dir = Path(tempfile.gettempdir()) / "kickbase-espn-scoreboard-v2"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir,
+                                         delete=False) as handle:
+            tmp = Path(handle.name)
+            json.dump(payload, handle)
+        tmp.replace(cache_dir / f"{league}-{dates}.json")
+    except (OSError, ValueError):
+        pass
+
 def espn_events(league, dates):
-    # Public schedule only: do not send Kickbase credentials, player IDs or league IDs.
-    response=requests.get(f"{ESPN}/{league}/scoreboard",params={"dates":dates,"limit":1000},timeout=8)
-    response.raise_for_status()
-    payload=response.json()
-    events=payload.get("events")
-    if not isinstance(events,list) or len(events)>=1000:
-        raise ValueError("Missing or potentially truncated ESPN schedule")
+    payload = _scoreboard_payload(league, dates)
+    events = payload["events"]
+    count = num(payload.get("count"))
+    if len(events) >= ESPN_LIMIT or (count is not None and count > len(events)):
+        raise ESPNTruncated(f"{league} dates={dates}: potentially truncated ({len(events)} events, count={count})")
     rows=[]
     for event in events:
         dt=stamp(event.get("date"))
@@ -171,19 +230,62 @@ def espn_events(league, dates):
             names={canonical(t.get(k)) for k in ("displayName","shortDisplayName","name") if t.get(k)}
             teams.append((str(t["id"]),names))
         rows.append((str(event["id"]),dt,teams))
+    _cache_scoreboard(league, dates, payload)
     return rows
+
+def _fallback_allowed(exc):
+    return isinstance(exc, ESPNTruncated) or (
+        isinstance(exc, requests.HTTPError) and exc.response is not None
+        and exc.response.status_code == 400
+    )
+
+def espn_window(league, lo, hi):
+    """Use supported calendar periods; never send a hyphenated date range.
+
+    Split a failed/truncated year into the relevant months, then days.
+    Do not substitute an empty list for a failed source.
+    """
+    first = lo.date() - timedelta(days=1)
+    last = hi.date() + timedelta(days=1)
+    rows = {}
+    def add(items):
+        for row in items:
+            if lo <= row[1] <= hi:
+                rows[row[0]] = row
+    for year in range(first.year, last.year + 1):
+        try:
+            add(espn_events(league, str(year)))
+            continue
+        except (requests.HTTPError, ESPNTruncated) as exc:
+            if not _fallback_allowed(exc):
+                raise
+            print(f"ESPN {league} year={year}: trying smaller periods ({exc})", flush=True)
+        begin = max(first, datetime(year, 1, 1).date())
+        finish = min(last, datetime(year, 12, 31).date())
+        for month in range(begin.month, finish.month + 1):
+            try:
+                add(espn_events(league, f"{year:04d}{month:02d}"))
+                continue
+            except (requests.HTTPError, ESPNTruncated) as exc:
+                if not _fallback_allowed(exc):
+                    raise
+                print(f"ESPN {league} month={year:04d}{month:02d}: trying days ({exc})", flush=True)
+            day = max(begin, datetime(year, month, 1).date())
+            while day <= finish and day.month == month:
+                add(espn_events(league, day.strftime("%Y%m%d")))
+                day += timedelta(days=1)
+    return sorted(rows.values(), key=lambda row: (row[1], row[0]))
 
 def external_schedule(names, fixtures):
     if not fixtures:
         return {},[],[]
     lo=min(m["date"] for m in fixtures)-timedelta(days=8)
     hi=max(m["date"] for m in fixtures)
-    dates=f"{lo:%Y%m%d}-{hi:%Y%m%d}"
     def safe(league):
         try:
-            return league,espn_events(league,dates),None
+            return league,espn_window(league,lo,hi),None
         except Exception as exc:
-            return league,[],type(exc).__name__
+            return league,[],f"{type(exc).__name__}: {str(exc)[:300]}"
     with ThreadPoolExecutor(max_workers=5) as pool:
         results=list(pool.map(safe,("ger.1",)+EXTRA))
     failures=[f"{l}:{e}" for l,_,e in results if e]
