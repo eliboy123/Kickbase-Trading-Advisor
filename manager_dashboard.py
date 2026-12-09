@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from manager_priority import priority_command, read_priority
 from manager_reasoning import GeminiHTTPError, answer
 
 ASSETS = Path(__file__).with_name("manager_web")
@@ -38,13 +39,14 @@ def read_status(database, account, league, mode, llm_enabled):
             SELECT at, kind, target, details, state, amount, decision_source FROM actions
             WHERE account = ? AND league = ? ORDER BY rowid DESC LIMIT 30
         """, (account, league))]
+        priority = read_priority(db, account, league)
     for action in actions:
         action["details"] = json.loads(action["details"])
         if action["kind"] == "lineup":
             action["target"] = None
     return {
         "league": league, "mode": mode, "llm_enabled": llm_enabled,
-        "cycles": cycles, "actions": actions,
+        "cycles": cycles, "actions": actions, "transfer_priority": priority,
         "snapshot": json.loads(snapshot["snapshot"]) if snapshot else None,
         "snapshot_at": snapshot["started"] if snapshot else None,
     }
@@ -140,6 +142,12 @@ def start_dashboard(database, account, league, mode, llm_key, schedule, control_
                 return
             try:
                 status = read_status(database, account, league, mode, bool(llm_key))
+                snapshot = status["snapshot"] or {}
+                market = (snapshot.get("overview") or {}).get("market") or []
+                action, player = priority_command(messages[-1]["text"], market)
+                if action:
+                    self.handle_priority(action, player, snapshot)
+                    return
                 context = {
                     "league": status["league"],
                     "mode": status["mode"],
@@ -147,6 +155,7 @@ def start_dashboard(database, account, league, mode, llm_key, schedule, control_
                     "snapshot": status["snapshot"],
                     "recent_cycles": status["cycles"],
                     "recent_actions": status["actions"],
+                    "transfer_priority": status["transfer_priority"],
                 }
                 now = int(time.time())
                 with closing(sqlite3.connect(database)) as db, db:
@@ -167,6 +176,33 @@ def start_dashboard(database, account, league, mode, llm_key, schedule, control_
             finally:
                 chat_lock.release()
             self.send_json(200, {"reply": reply})
+
+        def handle_priority(self, action, player, snapshot):
+            messages = {
+                "ambiguous": "Mehrere Spieler passen zur Anweisung. Verwende „Priorität: <Spieler-ID>“.",
+                "missing": "Ich finde den Spieler im letzten Transfermarktstand nicht. Verwende „Priorität: <Spielername>“.",
+                "unsupported": "Der Chat unterstützt eine Transferpriorität ohne zusätzliche Bedingungen.",
+            }
+            if action in messages:
+                self.send_json(200, {"reply": messages[action]})
+                return
+            with closing(sqlite3.connect(database, timeout=3)) as db, db:
+                if action == "clear":
+                    db.execute("DELETE FROM transfer_priority WHERE account = ? AND league = ?", (account, league))
+                    reply = "Transferpriorität gelöscht."
+                else:
+                    pid = str(player["id"])
+                    if (snapshot.get("market_scores") or {}).get(pid, {}).get("bid_status") == "owned":
+                        self.send_json(200, {"reply": f"{player['name']} ist bereits im Kader."})
+                        return
+                    db.execute("""
+                        INSERT INTO transfer_priority (account, league, player, name) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (account, league) DO UPDATE SET player = excluded.player, name = excluded.name
+                    """, (account, league, pid, player["name"]))
+                    reply = f"{player['name']} ist als Transferpriorität gespeichert."
+                    reply += " Der Manager prüft im nächsten Zyklus ein Gebot."
+            priority = {"id": pid, "name": player["name"]} if action == "set" else None
+            self.send_json(200, {"reply": reply, "transfer_priority": priority})
 
         def send_json(self, status_code, payload):
             body = json.dumps(payload).encode()

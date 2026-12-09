@@ -30,6 +30,7 @@ from manager_dashboard import start_dashboard
 from manager_forecast import forecast_attempt_key
 from manager_github_forecast import load_state
 from manager_overview import Overview, actual_selection, player_name
+from manager_priority import read_priority
 from manager_strategy import (
     Action, BID_SETTLEMENT_BUFFER, POINTS_WEIGHTS, TRADE_WEIGHTS, Transfer, bid_options,
     RECOVERY_WINDOW_SECONDS, lineup_options, lineup_slots, market_candidates, market_ratings, overpay_percentage,
@@ -227,6 +228,12 @@ class Manager:
             )
         """)
         self.db.execute("""
+            CREATE TABLE IF NOT EXISTS transfer_priority (
+                account TEXT NOT NULL, league TEXT NOT NULL, player TEXT NOT NULL, name TEXT NOT NULL,
+                PRIMARY KEY (account, league)
+            )
+        """)
+        self.db.execute("""
             CREATE TABLE IF NOT EXISTS playing_time (
                 competition INTEGER NOT NULL, player TEXT NOT NULL, checked_on TEXT NOT NULL,
                 percentage INTEGER, games INTEGER NOT NULL,
@@ -348,6 +355,8 @@ class Manager:
                 self.record_cycle(number, source="gemini", reason=explanation)
                 LOG.info("Gemini-Entscheidung: %d Gebote, %d Direktverkäufe, Aufstellung %s",
                          len(bid_indices), int(sale_index >= 0), "gewählt" if formation >= 0 else "offen")
+                if finance.get("required_bid_id"):
+                    bid_indices.sort()
                 return sale_index, formation, [bids[index] for index in bid_indices], "gemini"
             except (requests.RequestException, ValueError, TypeError, KeyError, IndexError) as error:
                 # The provider URL, key, and raw response are never passed to logs or the UI.
@@ -475,6 +484,15 @@ class Manager:
                     open_bids[entry["id"]] = max(entry["amount"], open_bids.get(entry["id"], 0))
         for pid, offers in confirmed_bids.items():
             open_bids[pid] = max(sum(offer["amount"] for offer in offers), open_bids.get(pid, 0))
+        transfer_priority = read_priority(self.db, self.account_key, self.league)
+        priority_id = transfer_priority["id"] if transfer_priority else None
+        if priority_id in owned:
+            with self.db:
+                self.db.execute("DELETE FROM transfer_priority WHERE account = ? AND league = ? AND player = ?",
+                                (self.account_key, self.league, priority_id))
+            priority_id = None
+        priority_active = any(str(player["i"]) == priority_id
+                              for player in market_candidates(market, owned, open_bids, None))
         unknown_commitments = (not overview["bids_identified"] or overview["bids_partial"]
                                or any(bid["amount"] is None for bid in overview["bids"]))
         locked_funds = sum(open_bids.values())
@@ -509,6 +527,8 @@ class Manager:
         if available > 0:
             for player in market:
                 pid = str(player["i"])
+                if priority_active and pid != priority_id:
+                    continue
                 own_offers = confirmed_bids.get(pid, [])
                 if len(own_offers) != 1 or pid in owned or ("withdraw_bid", pid) in keys:
                     continue
@@ -552,7 +572,7 @@ class Manager:
             eligible = list(market_candidates([player], owned, (), limit))
             without_player = [p for p in projected if str(p["i"]) != pid]
             ranked = bid_options(eligible, without_player, points, playing_time, decision_forecasts, matchups, rolls, limit,
-                                 cash=cash_limit, credit_until=credit_until)
+                                 cash=cash_limit, credit_until=credit_until, priority_id=priority_id)
             route = f"market/{quote(pid, safe='')}/offers"
             expiry = player["exs"]
             if ranked:
@@ -587,13 +607,21 @@ class Manager:
             "projected_balance": projected_balance, "recovering_for_matchday": protected,
         }
         ranking = bid_options(candidates, projected, points, playing_time, decision_forecasts, matchups, rolls,
-                              remaining_budget, seconds_to_checkpoint, cash=remaining_cash, credit_until=credit_until)
+                              remaining_budget, seconds_to_checkpoint, cash=remaining_cash,
+                              credit_until=credit_until, priority_id=priority_id)
+        priority_waiting = priority_active and not any(bid.metrics["user_priority"] for bid in ranking)
+        if priority_waiting:
+            ranking = [bid for bid in ranking if seconds_to_checkpoint is not None
+                       and bid.metrics["fills_lineup_slot"] and bid.metrics["expires_in"] <= seconds_to_checkpoint]
+        if priority_active and ranking:
+            finance["required_bid_id"] = ranking[0].action.key
         market_scores = market_ratings(market, selectable, points, playing_time, forecasts, matchups)
         ranked_by_id = {bid.action.key: bid for bid in ranking}
         for player in market:
             pid = str(player["i"])
             rating = market_scores[pid]
             rating["recent_matches"] = recent_matches.get(pid, [])
+            rating["user_priority"] = pid == priority_id
             bid = ranked_by_id.get(pid)
             if bid:
                 rating.update({
@@ -608,6 +636,10 @@ class Manager:
                 rating["bid_status"] = "player_status"
             elif unknown_commitments:
                 rating["bid_status"] = "uncertain_budget"
+            elif priority_waiting and pid == priority_id:
+                rating["bid_status"] = "priority_budget"
+            elif priority_waiting:
+                rating["bid_status"] = "priority_reserved"
             elif next(market_candidates([player], (), (), None), None) is None:
                 rating["bid_status"] = "listing_data"
             elif next(market_candidates([player], (), (), remaining_budget), None) is None:
@@ -626,7 +658,13 @@ class Manager:
             candidates = [p for p in candidates if str(p["i"]) != best.action.key
                           and max(p["mv"], p.get("prc", p.get("price"))) <= remaining_budget]
             ranking = bid_options(candidates, projected, points, playing_time, decision_forecasts, matchups, rolls,
-                                  remaining_budget, seconds_to_checkpoint, cash=remaining_cash, credit_until=credit_until)
+                                  remaining_budget, seconds_to_checkpoint, cash=remaining_cash,
+                                  credit_until=credit_until, priority_id=priority_id)
+            if priority_active and not any(bid.metrics["user_priority"] for bid in fallback_bids):
+                next_priority = next((bid for bid in ranking if bid.metrics["user_priority"]), None)
+                if next_priority is None:
+                    ranking = [bid for bid in ranking if seconds_to_checkpoint is not None
+                               and bid.metrics["fills_lineup_slot"] and bid.metrics["expires_in"] <= seconds_to_checkpoint]
 
         names = {str(player["i"]): player_name(player) for player in [*market, *squad]}
         formations = {-1: lineup_options(selectable, playing_time, points, matchups)}
@@ -751,7 +789,8 @@ class Manager:
                 self.execute(bid.action, write_time, decision_source=decision_source)
             if not bids and not sale and not replacements and not cancellations:
                 LOG.info("Keine Transfers: %s",
-                         "offene Gebote nicht vollständig bestätigt" if unknown_commitments
+                         "Budget für Transferpriorität zurückgehalten" if priority_waiting
+                         else "offene Gebote nicht vollständig bestätigt" if unknown_commitments
                          else "kein passender Kauf oder Verkauf verfügbar")
             if protected and checkpoint is not None and (lineup is None or budget - locked_funds < 0
                                                          or unknown_commitments):

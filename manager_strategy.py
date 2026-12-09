@@ -187,13 +187,14 @@ def market_ratings(market, selectable, form, playing_time, forecasts, matchups):
 
 
 def bid_options(market, selectable, form, playing_time, forecasts, matchups, rolls, available,
-                seconds_to_checkpoint=None, *, cash=None, credit_until=None):
+                seconds_to_checkpoint=None, *, cash=None, credit_until=None, priority_id=None):
     cash = available if cash is None else min(available, cash)
     options = lineup_options(selectable, playing_time, form)
     slots = lineup_slots(selectable)
     bids = []
     for player in market:
         pid = str(player["i"])
+        preferred = pid == priority_id
         value = player["mv"]
         ask = player.get("prc", player.get("price"))
         forecast, source = forecasts.get(pid, (None, None))
@@ -205,10 +206,10 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
         games = rating["point_games"]
         fixtures = rating["fixtures"]
         depth = rating["adds_depth"]
-        points_score = points if adds_slot or gain >= 5 or (depth and points >= 60) else None
+        points_score = points if preferred or adds_slot or gain >= 5 or (depth and points >= 60) else None
         top = (points_score is not None and points >= 75 and games >= 3 and recent >= 130
                and len(fixtures) >= 2 and all(match["ease"] >= .65 for match in fixtures))
-        sport_priority = "top" if top else "high"
+        sport_priority = "top" if top or preferred else "high"
         sport_price = bid_price(value, ask, rolls[pid], sport_priority, cash) if points_score is not None else None
         trade, trade_price = None, None
         if source == "advisor" and forecast is not None and forecast > 0:
@@ -221,16 +222,18 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
                 trade = trading_score(trade_price, margin)
         if sport_price is None and trade_price is None:
             continue
-        if sport_price is not None and (adds_slot or top or trade is None or points_score >= trade):
+        if sport_price is not None and (preferred or adds_slot or top or trade is None or points_score >= trade):
             kind, priority, amount, score = "points", sport_priority, sport_price, points_score
         else:
             kind, priority, amount, score = "trade", "mid", trade_price, trade
         margin = value + forecast - amount if forecast is not None else None
-        reason = ("Füllt einen fehlenden Platz in der Startelf" if adds_slot else
+        reason = ("Transferpriorität aus dem Chat" if preferred else
+                  "Füllt einen fehlenden Platz in der Startelf" if adds_slot else
                   f"Sportliche Verstärkung mit {points:.1f}/100 Punkten" if kind == "points" else
                   f"Marktwert-Trade mit {margin:+,} € prognostiziertem Abstand zum Gebot".replace(",", "."))
         metrics = {
             **rating, "score": score, "purchase_type": kind, "priority": priority, "trade_score": trade,
+            "user_priority": preferred,
             "requires_cash": kind != "trade" or credit_until is not None and player["exs"] > credit_until,
             "overpay_pct": overpay_percentage(amount, value),
             "expires_in": player["exs"], "price": amount, "market_value": value,
@@ -240,9 +243,10 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
                         player["exs"] + BID_SETTLEMENT_BUFFER)
         bids.append(Transfer(action, metrics, reason))
     return sorted(bids, key=lambda bid: (
-        bid.metrics["fills_lineup_slot"],
         bid.metrics["fills_lineup_slot"] and seconds_to_checkpoint is not None
         and bid.metrics["expires_in"] <= seconds_to_checkpoint,
+        bid.metrics["user_priority"],
+        bid.metrics["fills_lineup_slot"],
         bid.metrics["priority"] == "top", bid.metrics["priority"] == "high",
         bid.metrics["score"], -bid.action.amount,
     ), reverse=True)

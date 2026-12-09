@@ -49,7 +49,8 @@ def choose(api_key, context):
             "Gebote mit requires_cash müssen zusammen in cash_bid_budget passen. "
             "Nutze die Trading-Kreditlinie für gute Marktwert-Chancen und akzeptiere dort einen "
             "negativen Zwischenstand. In der Spieltagsvorbereitung hat der Schuldenabbau Vorrang. "
-            "Besetze fehlende Startplätze zuerst. Nutze anschließend gute Punkteverstärkungen und Trades "
+            "Wenn required_bid_id angegeben ist, muss das Gebot für diese Spieler-ID in deiner Auswahl sein. "
+            "Besetze fehlende Startplätze. Nutze zusätzlich gute Punkteverstärkungen und Trades "
             "mit positiver Marge. Vermeide konkurrierende Käufe für denselben Bedarf oder Gebote ohne echten Nutzen. "
             "Eine Liste ohne Gebote ist bei konkretem sportlichem oder finanziellem Grund zulässig. "
             "Erläutere deine Entscheidung in einem kurzen deutschen Satz ohne Rückfrage oder Empfehlung. "
@@ -90,7 +91,10 @@ def choose(api_key, context):
             or sum(item["price"] for item in chosen_bids) > context["bid_budget"]
             or sum(item["price"] for item in chosen_bids if item["requires_cash"]) > context["cash_bid_budget"]):
         raise ValueError("Gemini hat das Gebotsbudget oder die Gebotsanzahl pro Spieler überschritten")
-    if (any(item["fills_lineup_slot"] for item in candidates)
+    required = context.get("required_bid_id")
+    if required and not any(item["player_id"] == required for item in chosen_bids):
+        raise ValueError("Gemini hat das vorrangige Gebot ausgelassen")
+    if (not required and any(item["fills_lineup_slot"] for item in candidates)
             and not any(item["fills_lineup_slot"] for item in chosen_bids)):
         raise ValueError("Gemini hat eine verfügbare Verstärkung für eine fehlende Position ausgelassen")
     return sale, formation, bids, " ".join(reason.split())[:300]
@@ -108,6 +112,8 @@ def answer(api_key, context, messages):
         "sowie offene Gebote von abgeschlossenen Transfers. Berichte bei Statusfragen nur über den belegten Stand. "
         "transfer_plan enthält geplante Aktionen. attempted bedeutet Ausgang offen, sent bedeutet Anfrage "
         "bestätigt und simulated bedeutet Testlauf. Verwende decision_source für die Quelle einzelner Aktionen. "
+        "transfer_priority ist die vom Nutzer gespeicherte Spielerpriorität. Bestätige eine Priorität nur, "
+        "wenn sie in diesem Feld steht. Für Anweisungen zur Auswahl eines Spielers gibt es „Priorität: Spielername“. "
         "Schreibe ausgeführte Aktionen dem Manager zu. Unterstelle "
         "dem Nutzer keine Handlung. Gib Empfehlungen nur auf ausdrückliche Nachfrage und stelle bei Statusfragen "
         "keine Gegenfrage. Behaupte nie, im Chat eine Aktion ausgeführt, vorgemerkt oder zur Überwachung übernommen zu haben. "

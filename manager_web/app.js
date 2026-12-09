@@ -19,6 +19,7 @@ const bidStatuses = {
   eligible: "Gebot möglich", owned: "Im eigenen Kader", open_bid: "Eigenes Gebot offen",
   player_status: "Spielerstatus sperrt Gebot", uncertain_budget: "Offene Gebote werden geprüft",
   listing_data: "Angebotsdaten fehlen", budget: "Über Gebotsbudget", rules: "Kein Kaufkandidat nach den Regeln",
+  priority_budget: "Transferpriorität · wartet auf Budget", priority_reserved: "Budget für Transferpriorität reserviert",
 };
 const states = { attempted: "Ausgang offen", sent: "Bestätigt", simulated: "Simuliert" };
 
@@ -57,7 +58,8 @@ function renderMarket() {
     .sort((a, b) => {
       const first = displayedScores[a.id];
       const second = displayedScores[b.id];
-      return Number(second?.fills_lineup_slot ?? false) - Number(first?.fills_lineup_slot ?? false)
+      return Number(second?.user_priority ?? false) - Number(first?.user_priority ?? false)
+        || Number(second?.fills_lineup_slot ?? false) - Number(first?.fills_lineup_slot ?? false)
         || (priorityOrder[second?.priority] ?? 0) - (priorityOrder[first?.priority] ?? 0)
         || (second?.score ?? Math.max(second?.points_score ?? -1, second?.trade_score ?? -1))
            - (first?.score ?? Math.max(first?.points_score ?? -1, first?.trade_score ?? -1));
@@ -139,6 +141,11 @@ function renderCadence(schedule) {
   showNotice("next-run", schedule.next_run_at ? `Nächster automatischer Lauf ${formatDate(schedule.next_run_at)}` : "");
 }
 
+function renderPriority(priority, scores) {
+  const status = priority && bidStatuses[scores?.[priority.id]?.bid_status];
+  showNotice("transfer-priority", priority ? [`Transferpriorität ${priority.name}`, status].filter(Boolean).join(" · ") : "");
+}
+
 function render(data) {
   const snapshot = data.snapshot;
   const last = data.cycles[0];
@@ -167,6 +174,7 @@ function render(data) {
   set("source", last ? sourceNames[last.source] : "");
   llmEnabled = data.llm_enabled;
   renderCadence(data);
+  renderPriority(data.transfer_priority, snapshot?.market_scores);
   el("interval-change").hidden = !data.manual_enabled;
   [el("interval-minutes").min, el("interval-minutes").max] = data.interval_limits;
   const matchday = snapshot?.matchday ?? snapshot?.friday;
@@ -391,6 +399,7 @@ chatForm.addEventListener("submit", async (event) => {
       ? await response.json() : {};
     if (response.ok && typeof payload.reply === "string") {
       chatHistory.push(message, { role: "model", text: payload.reply });
+      if (Object.hasOwn(payload, "transfer_priority")) renderPriority(payload.transfer_priority);
       chatQuestion.value = "";
       showNotice("chat-status", "");
     } else {

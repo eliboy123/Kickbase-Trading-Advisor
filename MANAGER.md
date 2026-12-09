@@ -59,6 +59,8 @@ Der Chat wird verfügbar, sobald `KICK_GEMINI_API_KEY` und `KICK_UI_CONTROL_TOKE
 
 Mit jeder Frage erhält Gemini den letzten gespeicherten Stand deiner Liga, die jüngsten Läufe und Spielaktionen sowie bis zu drei vorherige Frage-Antwort-Paare. Der Chat berichtet über den Stand und die Entscheidungen des automatisch handelnden Managers. Das Gespräch bleibt im Browser-Tab und wird beim Neuladen geleert. Der Manager erlaubt bis zu acht Chat-Anfragen innerhalb von 24 Stunden, zusätzlich zu den 16 Anfragen für automatische Entscheidungen. Beide nutzen das API-Kontingent desselben Gemini-Projekts.
 
+Mit **„Priorität: Atubolu“** oder **„Biete auf Atubolu“** speichert der Chat einen Spieler aus dem aktuellen Transfermarktstand als Transferpriorität. Das Dashboard bestätigt die Speicherung. Der nächste Zyklus prüft das Gebot, auch über die Spielregeln bei ausgeschöpftem Gemini-Kontingent. Solange das Ziel am Markt und bezahlbar ist, kommt es vor anderen Käufen an die Reihe. Bei fehlendem Budget hält der Manager es für das Ziel zurück. Rechtzeitig auslaufende Gebote für fehlende Startplätze können in der Spieltagsvorbereitung Vorrang haben. Die Priorität endet bei Erwerb des Spielers oder mit **„Priorität löschen“**.
+
 ### Einsatzzeit-Schätzung für die Aufstellung
 
 Für verfügbare Kaderspieler nutzt der Manager die Leistungsdaten des Kickbase-Wettbewerbs. Der Anteil der letzten bis zu fünf erfassten Spieltage mit mindestens 60 Minuten gewichtet den bisherigen Punkteschnitt. Der aktuelle Spieltag und ungültige Minutenangaben bleiben außen vor. Fehlt die Historie, gilt der bisherige Punkteschnitt. Das Dashboard zeigt verfügbare Prozentwerte neben den geplanten Spielern. Gemini erhält dieselbe Schätzung und den gewichteten Wert für seine Formationsauswahl.
