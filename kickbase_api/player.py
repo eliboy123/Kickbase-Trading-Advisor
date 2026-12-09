@@ -21,7 +21,8 @@ def get_player_market_value(token, competition_id, player_id, last_mv_values, *,
     data = get_json_with_token(url, token, **request_options)
 
     # get last last_mv_values market values
-    market_values = [(item['dt'], item['mv']) for item in data['it'][-last_mv_values:]]
+    ordered = sorted(data["it"], key=lambda item: item["dt"])
+    market_values = [(item["dt"], item["mv"]) for item in ordered[-last_mv_values:]]
 
     # convert Unix epoch days to ISO date and wrap in dict
     epoch = datetime(1970, 1, 1)  # Unix epoch

@@ -15,6 +15,11 @@ const actionNames = {
 };
 const priorities = { mid: "Mid", high: "High", top: "Top Priority" };
 const priorityOrder = { mid: 1, high: 2, top: 3 };
+const bidStatuses = {
+  eligible: "Gebot möglich", owned: "Im eigenen Kader", open_bid: "Eigenes Gebot offen",
+  player_status: "Spielerstatus sperrt Gebot", uncertain_budget: "Offene Gebote werden geprüft",
+  listing_data: "Angebotsdaten fehlen", budget: "Über Gebotsbudget", rules: "Kein Kaufkandidat nach den Regeln",
+};
 const states = { attempted: "Ausgang offen", sent: "Bestätigt", simulated: "Simuliert" };
 
 const pointsFormat = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 1 });
@@ -54,7 +59,8 @@ function renderMarket() {
       const second = displayedScores[b.id];
       return Number(second?.fills_lineup_slot ?? false) - Number(first?.fills_lineup_slot ?? false)
         || (priorityOrder[second?.priority] ?? 0) - (priorityOrder[first?.priority] ?? 0)
-        || (second?.score ?? -1) - (first?.score ?? -1);
+        || (second?.score ?? Math.max(second?.points_score ?? -1, second?.trade_score ?? -1))
+           - (first?.score ?? Math.max(first?.points_score ?? -1, first?.trade_score ?? -1));
     })
     .map((player) => {
       const known = Number.isFinite(player.forecast) && Number.isFinite(player.market_value);
@@ -66,14 +72,16 @@ function renderMarket() {
         player.name, money(player.market_value), money(player.asking_price), money(player.forecast),
         change === null ? "–" : (change > 0 ? "+" : "") + money(change),
         { advisor: "Trading Advisor", trend: "Marktwert-Trend" }[player.forecast_source] ?? "Keine Daten",
-        Number.isFinite(score?.points_score) ? pointsFormat.format(score.points_score) : "–",
-        Number.isFinite(score?.trade_score) ? pointsFormat.format(score.trade_score) : "–",
-        opponents || "–"
+        Number.isFinite(score?.points_score) ? pointsFormat.format(score.points_score) : "Formdaten fehlen",
+        Number.isFinite(score?.trade_score) ? pointsFormat.format(score.trade_score)
+          : known ? "Preis fehlt" : "Prognose fehlt",
+        opponents || "Gegnerdaten fehlen",
+        bidStatuses[score?.bid_status] ?? "–",
       ];
     });
   const empty = displayedMarket === null ? "Noch kein Marktstand verfügbar."
     : filter ? "Keine Spieler gefunden." : "Der Transfermarkt ist leer.";
-  fillTable("market-inventory", rows, 9, empty);
+  fillTable("market-inventory", rows, 10, empty);
 }
 
 function renderOverview(data) {

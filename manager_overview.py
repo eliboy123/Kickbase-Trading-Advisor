@@ -49,34 +49,36 @@ def club_name(value):
 
 
 def upcoming_matchups(table, matches, now):
-    if not isinstance(table, list) or not isinstance(matches, list):
+    if not isinstance(matches, list):
         return {}
+    table = table if isinstance(table, list) else []
     standings = {team["teamInfoId"]: (index, team) for index, team in enumerate(table)
                  if isinstance(team, dict) and type(team.get("teamInfoId")) is int}
-    if len(standings) < 2:
-        return {}
+    teams = {tid: team for tid, (_, team) in standings.items()}
     fixtures = {}
     for match in matches:
         try:
             kickoff = datetime.fromisoformat(match["matchDateTimeUTC"]).timestamp()
-            home, away = match["team1"]["teamId"], match["team2"]["teamId"]
+            home, away = match["team1"], match["team2"]
+            home_id, away_id = home["teamId"], away["teamId"]
             if match.get("matchIsFinished") or kickoff <= now:
                 continue
         except (KeyError, TypeError, ValueError):
             continue
-        for club, opponent, location in ((home, away, "home"), (away, home, "away")):
-            if club not in standings or opponent not in standings:
-                continue
-            rank, other = standings[opponent]
+        teams.setdefault(home_id, home)
+        teams.setdefault(away_id, away)
+        for club, opponent, location in ((home_id, away_id, "home"), (away_id, home_id, "away")):
+            rank, other = standings.get(opponent, (None, teams[opponent]))
             edge = .1 if location == "home" else -.1
-            ease = round(min(1, max(0, rank / (len(standings) - 1) + edge)), 3)
+            ease = (round(min(1, max(0, rank / (len(standings) - 1) + edge)), 3)
+                    if rank is not None and len(standings) >= 2 else .5)
             fixtures.setdefault(club, []).append((kickoff, {
                 "team": other.get("teamName") or other.get("shortName") or str(opponent),
-                "location": location, "rank": rank + 1, "ease": ease,
+                "location": location, "rank": rank + 1 if rank is not None else None, "ease": ease,
             }))
     by_name = {}
     for club, games in fixtures.items():
-        _, team = standings[club]
+        team = teams[club]
         upcoming = [game for _, game in sorted(games, key=lambda match: match[0])[:2]]
         for alias in (team.get("teamName"), team.get("shortName")):
             if alias:
@@ -157,8 +159,11 @@ def trade_history(feed, own_name):
 def next_day_trend(history, current_value, today):
     values = {}
     for item in history:
-        value = euro_amount(item["mv"])
-        day = date.fromisoformat(item["date"])
+        try:
+            value = euro_amount(item["mv"])
+            day = date.fromisoformat(item["date"])
+        except (KeyError, TypeError, ValueError):
+            continue
         if value and day <= today:
             values[day] = value
     days = sorted(values)[-4:]
@@ -183,7 +188,7 @@ class Overview:
         self.scope = scope
         self.competition = competition
         self.base = base
-        self.backoff_until = 0
+        self.backoff_until = {}
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS overview_cache (
                 scope TEXT NOT NULL, resource TEXT NOT NULL, checked INTEGER NOT NULL,
@@ -192,14 +197,14 @@ class Overview:
         """)
         self.db.commit()
 
-    def cached(self, resource, ttl, fetch, now, deadline, *, stale=False):
+    def cached(self, resource, ttl, fetch, now, deadline, *, stale=False, source="kickbase"):
         row = self.db.execute(
             "SELECT checked, payload FROM overview_cache WHERE scope = ? AND resource = ?",
             (self.scope, resource),
         ).fetchone()
         if row and now - row[0] < ttl:
             return json.loads(row[1]), row[0]
-        if time.monotonic() < deadline and time.monotonic() >= self.backoff_until:
+        if time.monotonic() < deadline and time.monotonic() >= self.backoff_until.get(source, 0):
             try:
                 payload = fetch()
             except READ_ERRORS as error:
@@ -207,14 +212,14 @@ class Overview:
                     not isinstance(error, requests.HTTPError) or error.response is None
                     or error.response.status_code == 429 or error.response.status_code >= 500
                 ):
-                    self.backoff_until = time.monotonic() + 600
+                    self.backoff_until[source] = time.monotonic() + 600
             else:
                 self.db.execute("INSERT OR REPLACE INTO overview_cache VALUES (?, ?, ?, ?)",
                                 (self.scope, resource, now, json.dumps(payload)))
                 return payload, now
         return (json.loads(row[1]), row[0]) if row and stale else (None, None)
 
-    def forecasts(self, token, players, advisor, today, now, *, seconds=10):
+    def forecasts(self, token, players, advisor, today, now, *, seconds=15):
         deadline = time.monotonic() + seconds
         forecasts = {}
         for player in players:
@@ -225,14 +230,15 @@ class Overview:
             if pid in advisor:
                 forecasts[pid] = (round(advisor[pid]), "advisor")
                 continue
-            estimate, _ = self.cached(
-                f"trend:{self.competition}:{pid}:{value}:{today}", 86400,
-                lambda: next_day_trend(get_player_market_value(
+            history, _ = self.cached(
+                f"market-history:{self.competition}:{pid}", 21600,
+                lambda: get_player_market_value(
                     token, self.competition, quote(pid, safe=""), 7,
                     timeframe=92, retry_rate_limits=False, timeout=3,
-                ), value, today),
-                now, deadline,
+                ),
+                now, deadline, stale=True,
             )
+            estimate = next_day_trend(history, value, today) if history else None
             if estimate is not None:
                 forecasts[pid] = (estimate - value, "trend")
         self.db.commit()
@@ -254,7 +260,7 @@ class Overview:
         if kickoff is None and self.competition == 1:
             season = today.year if today.month >= 7 else today.year - 1
             fixtures, _ = self.cached(f"fixtures:{season}", 1800, lambda: openliga("getmatchdata", season),
-                                      now, deadline)
+                                      now, deadline, source="openliga")
             kickoff = next_matchday_start(
                 ((match.get("group", {}).get("groupOrderID"), match.get("matchDateTimeUTC"))
                  for match in fixtures or [] if isinstance(match, dict) and isinstance(match.get("group"), dict)), now,
@@ -268,10 +274,10 @@ class Overview:
         season = today.year if today.month >= 7 else today.year - 1
         deadline = time.monotonic() + 10
 
-        table, _ = self.cached(f"standings:{season}", 21600, lambda: openliga("getbltable", season),
-                               now, deadline, stale=True)
         matches, _ = self.cached(f"fixtures:{season}", 1800, lambda: openliga("getmatchdata", season),
-                                 now, deadline, stale=True)
+                                 now, deadline, stale=True, source="openliga")
+        table, _ = self.cached(f"standings:{season}", 21600, lambda: openliga("getbltable", season),
+                               now, deadline, stale=True, source="openliga")
         fixtures = upcoming_matchups(table, matches, now)
         if not fixtures:
             self.db.commit()
@@ -284,10 +290,11 @@ class Overview:
         )
         names = {str(team.get("tid")): team.get("tn") for team in clubs or [] if isinstance(team, dict)}
         result = {}
-        for player in market:
+        for player in {str(player["i"]): player for player in market}.values():
             pid = str(player["i"])
-            name = player.get("tn") or names.get(str(player.get("tid", player.get("teamId"))))
-            if not name:
+            upcoming = (fixtures.get(club_name(player.get("tn")))
+                        or fixtures.get(club_name(names.get(str(player.get("tid", player.get("teamId")))))))
+            if not upcoming:
                 detail, _ = self.cached(
                     f"club:1:{pid}", 21600,
                     lambda: get_json_with_token(f"{BASE_URL}/competitions/1/players/{quote(pid, safe='')}",
@@ -295,8 +302,8 @@ class Overview:
                     now, deadline, stale=True,
                 )
                 if isinstance(detail, dict):
-                    name = detail.get("tn") or names.get(str(detail.get("tid", detail.get("teamId"))))
-            upcoming = fixtures.get(club_name(name))
+                    upcoming = (fixtures.get(club_name(detail.get("tn")))
+                                or fixtures.get(club_name(names.get(str(detail.get("tid", detail.get("teamId")))))))
             if upcoming:
                 result[pid] = upcoming
         self.db.commit()

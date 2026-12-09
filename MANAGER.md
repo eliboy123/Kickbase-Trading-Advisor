@@ -71,6 +71,8 @@ Die Daten der Kandidaten werden pro Spieler und Tag im SQLite-Volume zwischenges
 
 Der Transfermarkt zeigt den aktuellen Marktwert, den Angebotspreis und den geschätzten Marktwert für morgen. Eine aktuelle Prognose aus `forecast.csv` hat Vorrang. Wenn sie fehlt, wird der aktuelle Marktwert mit dem Median der letzten aufeinanderfolgenden Tagesänderungen fortgeschrieben. Bei zu wenig Historie bleibt die Anzeige leer. Die Quelle steht pro Spieler in der Tabelle.
 
+Die Bewertung erfasst auch Spieler außerhalb des aktuellen Gebotsbudgets und Spieler mit offenen eigenen Geboten. Der angezeigte Trading-Score basiert auf dem höheren Wert aus Marktwert und Angebotspreis. Der Manager prüft seine tatsächlichen Gebote separat mit dem vorgesehenen Aufschlag. Die Spalte **Gebotsstatus** zeigt, warum ein Spieler im aktuellen Zyklus als Kaufkandidat infrage kommt oder herausfällt.
+
 Offene eigene Gebote werden aus den verfügbaren Kickbase-Angebotsdaten zugeordnet. Ein lokal erfasstes Gebot ohne Bestätigung im Markt ist entsprechend gekennzeichnet. Die Historie zeigt bis zu 100 eigene abgeschlossene Transfers aus der Kickbase-Aktivitätsliste. Die Datenansicht aktualisiert sich mit dem nächsten Manager-Durchlauf.
 
 ### Gewichtung und Verkaufssignale

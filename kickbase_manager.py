@@ -32,7 +32,7 @@ from manager_github_forecast import load_state
 from manager_overview import Overview, actual_selection, player_name
 from manager_strategy import (
     Action, BID_SETTLEMENT_BUFFER, POINTS_WEIGHTS, TRADE_WEIGHTS, Transfer, bid_options,
-    RECOVERY_WINDOW_SECONDS, lineup_options, lineup_slots, market_candidates, overpay_percentage,
+    RECOVERY_WINDOW_SECONDS, lineup_options, lineup_slots, market_candidates, market_ratings, overpay_percentage,
     sales_options, squad_value, trading_credit, trading_credit_limit,
 )
 from manager_reasoning import DAILY_REQUEST_LIMIT, choose
@@ -515,8 +515,8 @@ class Manager:
                     LOG.info("Gebot unter Marktwert für %s: Angebots-ID fehlt", pid)
         analysis_pool = [*candidates, *(player for player, _ in stale_bids)]
         rolls = {str(player["i"]): random() for player in analysis_pool}
-        matchups = self.overview.matchups(self.token, [*analysis_pool, *squad], local_now.date(), now)
-        playing_time, points = self.squad_form(squad, analysis_pool)
+        matchups = self.overview.matchups(self.token, [*analysis_pool, *squad, *market], local_now.date(), now)
+        playing_time, points = self.squad_form(squad, [*analysis_pool, *market])
         debt = max(0, recovery_gap)
         if protected and checkpoint is not None:
             debt = max(debt, -budget)
@@ -581,7 +581,31 @@ class Manager:
         }
         ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
                               remaining_budget, seconds_to_checkpoint, cash=remaining_cash, credit_until=credit_until)
-        market_scores = {bid.action.key: bid.metrics for bid in ranking}
+        market_scores = market_ratings(market, selectable, points, playing_time, forecasts, matchups)
+        ranked_by_id = {bid.action.key: bid for bid in ranking}
+        for player in market:
+            pid = str(player["i"])
+            rating = market_scores[pid]
+            bid = ranked_by_id.get(pid)
+            if bid:
+                rating.update({
+                    "priority": bid.metrics["priority"], "score": bid.metrics["score"],
+                    "fills_lineup_slot": bid.metrics["fills_lineup_slot"], "bid_status": "eligible",
+                })
+            elif pid in owned:
+                rating["bid_status"] = "owned"
+            elif pid in open_bids:
+                rating["bid_status"] = "open_bid"
+            elif player.get("st") != 0:
+                rating["bid_status"] = "player_status"
+            elif unknown_commitments:
+                rating["bid_status"] = "uncertain_budget"
+            elif next(market_candidates([player], (), (), None), None) is None:
+                rating["bid_status"] = "listing_data"
+            elif next(market_candidates([player], (), (), remaining_budget), None) is None:
+                rating["bid_status"] = "budget"
+            else:
+                rating["bid_status"] = "rules"
         model_bids = ranking
         fallback_bids = []
         while ranking:

@@ -41,7 +41,8 @@ def lineup_options(squad, playing_time=None, form=None, matchups=None):
     def weighted_points(player):
         pid = str(player["i"])
         percentage, _ = playing_time.get(pid, (None, 0))
-        average, _ = form.get(pid, (player.get("ap") or 0, 0))
+        fallback = player.get("ap")
+        average, _ = form.get(pid, (fallback if type(fallback) in (int, float) else 0, 0))
         expected = average if percentage is None else average * percentage / 100
         fixtures = matchups.get(pid)
         if fixtures:
@@ -97,7 +98,7 @@ def market_candidates(market, owned, pending_ids, available):
             continue
         value, price, expiry = player.get("mv"), player.get("prc", player.get("price")), player.get("exs")
         if all(type(field) is int and field > 0 for field in (value, price, expiry)):
-            if max(value, price) <= available:
+            if available is None or max(value, price) <= available:
                 yield player
 
 
@@ -127,6 +128,64 @@ def overpay_percentage(amount, value):
     return round(100 * (amount - value) / value, 2)
 
 
+def sporting_rating(player, selectable, form, playing_time, matchups, options, slots):
+    pid = str(player["i"])
+    average = player.get("ap")
+    fallback = average if type(average) in (int, float) else None
+    recent, games = form.get(pid, (fallback, 0))
+    has_form = recent is not None
+    recent = recent if has_form else 0
+    minutes, minute_games = playing_time.get(pid, (None, 0))
+    fixtures = matchups.get(pid, [])
+    difficulty = (sum(match["ease"] for match in fixtures) + .5 * (2 - len(fixtures))) / 2
+    extended = selectable if any(str(p["i"]) == pid for p in selectable) else [*selectable, player]
+    trial = lineup_options(extended, playing_time, form)
+    gain = trial[0][1] - options[0][1] if trial and options else 0
+    adds_slot = slots < 11 and lineup_slots(extended) > slots
+    position_scores = [form.get(str(p["i"]), (p.get("ap") or 0, 0))[0]
+                       for p in selectable if p.get("st") == 0 and p.get("pos") == player.get("pos")]
+    depth = bool(games and recent >= max(100, median(position_scores) + 10 if position_scores else 0))
+    components = {
+        "recent_form": clamp(recent / 200),
+        "matchups": difficulty,
+        "playing_time": minutes / 100 if minutes is not None else .5,
+        "squad_upgrade": 1 if adds_slot else clamp(gain / 40),
+    }
+    points = round(sum(POINTS_WEIGHTS[key] * factor for key, factor in components.items()), 1)
+    return {
+        "points_score": points, "form_available": has_form, "adds_depth": depth, "fills_lineup_slot": adds_slot,
+        "fixtures": fixtures, "position": player.get("pos"),
+        "last5_points": recent if games else None, "point_games": games,
+        "fallback_average": fallback if not games else None, "playing_time_pct": minutes,
+        "playing_time_games": minute_games, "lineup_gain": gain,
+        "components": {key: round(factor * POINTS_WEIGHTS[key], 1) for key, factor in components.items()},
+    }
+
+
+def trading_score(price, margin):
+    return round(65 * clamp(margin / price / .10) + 35 * clamp(margin / 500_000), 1)
+
+
+def market_ratings(market, selectable, form, playing_time, forecasts, matchups):
+    options = lineup_options(selectable, playing_time, form)
+    slots = lineup_slots(selectable)
+    ratings = {}
+    for player in market:
+        pid = str(player["i"])
+        rating = sporting_rating(player, selectable, form, playing_time, matchups, options, slots)
+        value, ask = player.get("mv"), player.get("prc", player.get("price"))
+        forecast, _ = forecasts.get(pid, (None, None))
+        score = None
+        if forecast is not None and all(type(amount) is int and amount > 0 for amount in (value, ask)):
+            price = max(value, ask)
+            score = trading_score(price, value + forecast - price)
+        ratings[pid] = {
+            "points_score": rating["points_score"] if rating["form_available"] else None,
+            "trade_score": score, "fixtures": rating["fixtures"],
+        }
+    return ratings
+
+
 def bid_options(market, selectable, form, playing_time, forecasts, matchups, rolls, available,
                 seconds_to_checkpoint=None, *, cash=None, credit_until=None):
     cash = available if cash is None else min(available, cash)
@@ -138,24 +197,14 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
         value = player["mv"]
         ask = player.get("prc", player.get("price"))
         forecast, source = forecasts.get(pid, (None, None))
-        recent, games = form.get(pid, (player.get("ap") or 0, 0))
-        minutes, minute_games = playing_time.get(pid, (None, 0))
-        fixtures = matchups.get(pid, [])
-        difficulty = (sum(match["ease"] for match in fixtures) + .5 * (2 - len(fixtures))) / 2
-        extended = [*selectable, player]
-        trial = lineup_options(extended, playing_time, form)
-        gain = trial[0][1] - options[0][1] if trial and options else 0
-        adds_slot = slots < 11 and lineup_slots(extended) > slots
-        position_scores = [form.get(str(p["i"]), (p.get("ap") or 0, 0))[0]
-                           for p in selectable if p.get("st") == 0 and p.get("pos") == player["pos"]]
-        depth = bool(games and recent >= max(100, median(position_scores) + 10 if position_scores else 0))
-        components = {
-            "recent_form": clamp(recent / 200),
-            "matchups": difficulty,
-            "playing_time": minutes / 100 if minutes is not None else .5,
-            "squad_upgrade": 1 if adds_slot else clamp(gain / 40),
-        }
-        points = round(sum(POINTS_WEIGHTS[key] * factor for key, factor in components.items()), 1)
+        rating = sporting_rating(player, selectable, form, playing_time, matchups, options, slots)
+        points = rating["points_score"]
+        adds_slot = rating["fills_lineup_slot"]
+        gain = rating["lineup_gain"]
+        recent = rating["last5_points"]
+        games = rating["point_games"]
+        fixtures = rating["fixtures"]
+        depth = rating["adds_depth"]
         points_score = points if adds_slot or gain >= 5 or (depth and points >= 60) else None
         top = (points_score is not None and points >= 75 and games >= 3 and recent >= 130
                and len(fixtures) >= 2 and all(match["ease"] >= .65 for match in fixtures))
@@ -169,7 +218,7 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
             trade_price = bid_price(value, ask, rolls[pid], "mid", limit)
             if trade_price is not None:
                 margin = expected_value - trade_price
-                trade = round(65 * clamp(margin / trade_price / .10) + 35 * clamp(margin / 500_000), 1)
+                trade = trading_score(trade_price, margin)
         if sport_price is None and trade_price is None:
             continue
         if sport_price is not None and (adds_slot or top or trade is None or points_score >= trade):
@@ -181,17 +230,11 @@ def bid_options(market, selectable, form, playing_time, forecasts, matchups, rol
                   f"Sportliche Verstärkung mit {points:.1f}/100 Punkten" if kind == "points" else
                   f"Marktwert-Trade mit {margin:+,} € prognostiziertem Abstand zum Gebot".replace(",", "."))
         metrics = {
-            "score": score, "purchase_type": kind, "priority": priority, "points_score": points, "trade_score": trade,
+            **rating, "score": score, "purchase_type": kind, "priority": priority, "trade_score": trade,
             "requires_cash": kind != "trade" or credit_until is not None and player["exs"] > credit_until,
             "overpay_pct": overpay_percentage(amount, value),
-            "fills_lineup_slot": adds_slot, "fixtures": fixtures, "position": player["pos"],
-            "expires_in": player["exs"],
-            "price": amount, "market_value": value, "last5_points": recent if games else None,
-            "point_games": games, "fallback_average": recent if not games else None,
-            "playing_time_pct": minutes, "playing_time_games": minute_games,
+            "expires_in": player["exs"], "price": amount, "market_value": value,
             "forecast_change": forecast, "forecast_source": source, "projected_value_above_bid": margin,
-            "lineup_gain": round(gain, 1),
-            "components": {key: round(factor * POINTS_WEIGHTS[key], 1) for key, factor in components.items()},
         }
         action = Action("bid", pid, f"market/{quote(pid, safe='')}/offers", {"price": amount}, amount,
                         player["exs"] + BID_SETTLEMENT_BUFFER)
