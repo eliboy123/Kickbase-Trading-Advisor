@@ -194,11 +194,19 @@ def _cache_scoreboard(league, dates, payload):
     try:
         cache_dir = Path(tempfile.gettempdir()) / "kickbase-espn-scoreboard-v2"
         cache_dir.mkdir(parents=True, exist_ok=True)
+        target = cache_dir / f"{league}-{dates}.json"
+        # Cache hits must not extend the TTL indefinitely.
+        try:
+            if (time.time() - target.stat().st_mtime < ESPN_CACHE_TTL
+                    and json.loads(target.read_text(encoding="utf-8")) == payload):
+                return
+        except (OSError, ValueError):
+            pass
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_dir,
                                          delete=False) as handle:
             tmp = Path(handle.name)
             json.dump(payload, handle)
-        tmp.replace(cache_dir / f"{league}-{dates}.json")
+        tmp.replace(target)
     except (OSError, ValueError):
         pass
 
