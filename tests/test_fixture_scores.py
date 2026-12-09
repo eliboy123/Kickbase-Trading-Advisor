@@ -51,6 +51,38 @@ class FixtureTests(unittest.TestCase):
                          (100,2,2,.25))
         self.assertIsNone(f.injury_score({"it":[{"st":0},{"st":None}]})[0])
 
+    def test_espn_window_crosses_years_and_deduplicates(self):
+        lo = datetime(2026, 12, 29, tzinfo=timezone.utc)
+        hi = datetime(2027, 1, 10, tzinfo=timezone.utc)
+        inside = ("one", lo + timedelta(days=1), [])
+        outside = ("old", lo - timedelta(days=2), [])
+        newer = ("two", hi, [])
+        with patch.object(f, "espn_events", side_effect=[[outside, inside], [inside, newer]]) as api:
+            self.assertEqual(f.espn_window("ger.1", lo, hi), [inside, newer])
+        self.assertEqual([c.args[1] for c in api.call_args_list], ["2026", "2027"])
+
+    def test_espn_window_falls_back_to_month_and_day(self):
+        lo = datetime(2026, 12, 9, tzinfo=timezone.utc)
+        hi = lo + timedelta(days=1)
+        event = ("one", lo, [])
+        def fake(league, dates):
+            if len(dates) < 8:
+                raise f.ESPNTruncated("test")
+            return [event] if dates == "20261209" else []
+        with patch.object(f, "espn_events", side_effect=fake) as api:
+            self.assertEqual(f.espn_window("ger.1", lo, hi), [event])
+        self.assertEqual([c.args[1] for c in api.call_args_list],
+                         ["2026", "202612", "20261208", "20261209", "20261210", "20261211"])
+
+    def test_espn_window_does_not_hide_unavailable_source(self):
+        import requests
+        response = requests.Response()
+        response.status_code = 403
+        with patch.object(f, "espn_events", side_effect=requests.HTTPError("blocked", response=response)) as api:
+            with self.assertRaises(requests.HTTPError):
+                f.espn_window("ger.1", NOW, NOW + timedelta(days=1))
+        self.assertEqual(api.call_count, 1)
+
     def test_workload_source_failure_not_zero(self):
         kickoff=NOW+timedelta(days=3)
         self.assertEqual(f.workload([], "1", kickoff, {"1":"a"},[],["unavailable"]),(None,0,None))
