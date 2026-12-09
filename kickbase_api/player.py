@@ -14,14 +14,18 @@ def get_player_id(token, competition_id, name):
 
     return player_id
 
-def get_player_market_value(token, competition_id, player_id, last_mv_values, *, timeframe=365, **request_options):
+def get_player_market_value(token, competition_id, player_id, last_mv_values, *,
+                            timeframe=365, league_id=None, **request_options):
     """Get the market value history of a player."""
 
-    url = f"{BASE_URL}/competitions/{competition_id}/players/{player_id}/marketvalue/{timeframe}"
+    scope = f"competitions/{competition_id}" if league_id is None else f"leagues/{league_id}"
+    url = f"{BASE_URL}/{scope}/players/{player_id}/marketvalue/{timeframe}"
     data = get_json_with_token(url, token, **request_options)
 
     # get last last_mv_values market values
-    ordered = sorted(data["it"], key=lambda item: item["dt"])
+    ordered = sorted((item for item in data["it"] if isinstance(item, dict)
+                      and type(item.get("dt")) is int and type(item.get("mv")) is int),
+                     key=lambda item: item["dt"])
     market_values = [(item["dt"], item["mv"]) for item in ordered[-last_mv_values:]]
 
     # convert Unix epoch days to ISO date and wrap in dict

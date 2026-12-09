@@ -79,8 +79,7 @@ def recent_points(entries, today):
                 by_day[played_on] = points
         except (KeyError, TypeError, ValueError):
             continue
-    days = sorted(by_day, reverse=True)[:5]
-    return (round(sum(by_day[day] for day in days) / len(days), 1), len(days)) if days else (None, 0)
+    return [{"date": day.isoformat(), "points": by_day[day]} for day in sorted(by_day, reverse=True)[:5]]
 
 
 def load_forecast(path):
@@ -237,7 +236,10 @@ class Manager:
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(playing_time)")}
         if "average_points" not in columns:
             self.db.execute("ALTER TABLE playing_time ADD COLUMN average_points REAL")
+        if "point_games" not in columns:
             self.db.execute("ALTER TABLE playing_time ADD COLUMN point_games INTEGER")
+        if "recent_matches" not in columns:
+            self.db.execute("ALTER TABLE playing_time ADD COLUMN recent_matches TEXT")
         self.db.commit()
         self.overview = Overview(db, f"{self.account_key}:{league}", competition_id, self.base)
 
@@ -245,9 +247,9 @@ class Manager:
         today = datetime.now(BERLIN).date()
         day = today.isoformat()
         stored = {
-            player: (checked_on, percentage, games, average, point_games)
-            for player, checked_on, percentage, games, average, point_games in self.db.execute("""
-                SELECT player, checked_on, percentage, games, average_points, point_games
+            player: (checked_on, percentage, games, average, point_games, matches)
+            for player, checked_on, percentage, games, average, point_games, matches in self.db.execute("""
+                SELECT player, checked_on, percentage, games, average_points, point_games, recent_matches
                 FROM playing_time WHERE competition = ?
             """, (self.competition_id,))
         }
@@ -255,7 +257,7 @@ class Manager:
         eligible = [str(player["i"]) for player in [*sorted(squad, key=lambda player: player.get("st") != 0), *candidates]]
         deadline = time.monotonic() + PLAYING_TIME_REFRESH_BUDGET
         for player_id in dict.fromkeys(eligible):
-            if player_id in stored and stored[player_id][0] == day and stored[player_id][4] is not None:
+            if player_id in stored and stored[player_id][0] == day and stored[player_id][5] is not None:
                 continue
             if time.monotonic() >= deadline or time.monotonic() < self.playing_time_retry_at:
                 break
@@ -265,31 +267,35 @@ class Manager:
                     retry_rate_limits=False, timeout=4,
                 )
                 percentage, games = playing_time_estimate(entries, today)
-                average, point_games = recent_points(entries, today)
+                matches = recent_points(entries, today)
+                point_games = len(matches)
+                average = round(sum(match["points"] for match in matches) / point_games, 1) if point_games else None
             except requests.HTTPError as error:
                 if error.response is None or error.response.status_code != 404:
                     self.playing_time_retry_at = time.monotonic() + PLAYING_TIME_RETRY_DELAY
                     LOG.info("Einsatzzeit-Historie vorübergehend nicht verfügbar.")
                     break
-                percentage, games, average, point_games = None, 0, None, 0
+                percentage, games, average, point_games, matches = None, 0, None, 0, []
             except requests.RequestException:
                 self.playing_time_retry_at = time.monotonic() + PLAYING_TIME_RETRY_DELAY
                 LOG.info("Einsatzzeit-Historie vorübergehend nicht verfügbar.")
                 break
             except (KeyError, TypeError, ValueError):
-                percentage, games, average, point_games = None, 0, None, 0
+                percentage, games, average, point_games, matches = None, 0, None, 0, []
 
-            stored[player_id] = (day, percentage, games, average, point_games)
+            match_data = json.dumps(matches)
+            stored[player_id] = (day, percentage, games, average, point_games, match_data)
             self.db.execute("""
                 INSERT OR REPLACE INTO playing_time
-                (competition, player, checked_on, percentage, games, average_points, point_games)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (self.competition_id, player_id, day, percentage, games, average, point_games))
+                (competition, player, checked_on, percentage, games, average_points, point_games, recent_matches)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (self.competition_id, player_id, day, percentage, games, average, point_games, match_data))
         self.db.commit()
         fresh = {pid: stored[pid] for pid in eligible if pid in stored and stored[pid][0] == day}
         playing_time = {pid: (row[1], row[2]) for pid, row in fresh.items() if row[1] is not None}
         points = {pid: (row[3], row[4]) for pid, row in fresh.items() if row[3] is not None}
-        return playing_time, points
+        recent = {pid: json.loads(stored[pid][5]) for pid in eligible if pid in stored and stored[pid][5]}
+        return playing_time, points, recent
 
     def record_cycle(self, number, **fields):
         # Column names come exclusively from internal call sites.
@@ -456,6 +462,7 @@ class Manager:
         credit = trading_credit(market_value, checkpoint, now)
         advisor = load_forecast(self.forecast)
         forecasts = self.overview.forecasts(self.token, [*squad, *market], advisor, local_now.date(), now)
+        decision_forecasts = {pid: estimate for pid, estimate in forecasts.items() if estimate[1] != "sparse_trend"}
         overview = self.overview.collect(self.token, current, squad, market, {}, forecasts, active, now)
 
         open_bids = {pid: amount for kind, pid, amount in active if kind == "bid" and pid not in owned}
@@ -516,11 +523,11 @@ class Manager:
         analysis_pool = [*candidates, *(player for player, _ in stale_bids)]
         rolls = {str(player["i"]): random() for player in analysis_pool}
         matchups = self.overview.matchups(self.token, [*analysis_pool, *squad, *market], local_now.date(), now)
-        playing_time, points = self.squad_form(squad, [*analysis_pool, *market])
+        playing_time, points, recent_matches = self.squad_form(squad, [*analysis_pool, *market])
         debt = max(0, recovery_gap)
         if protected and checkpoint is not None:
             debt = max(debt, -budget)
-        sales = sales_options(squad, selectable, playing_time, points, forecasts, protected, debt, matchups)
+        sales = sales_options(squad, selectable, playing_time, points, decision_forecasts, protected, debt, matchups)
         sales = [sale for sale in sales if not any((kind, sale.action.key) in keys for kind in ("sell", "accept"))]
         sale_choices = sales[:5]
         sale = sales[0] if sales else None
@@ -544,7 +551,7 @@ class Manager:
             cash_limit = remaining_cash + open_bids[pid]
             eligible = list(market_candidates([player], owned, (), limit))
             without_player = [p for p in projected if str(p["i"]) != pid]
-            ranked = bid_options(eligible, without_player, points, playing_time, forecasts, matchups, rolls, limit,
+            ranked = bid_options(eligible, without_player, points, playing_time, decision_forecasts, matchups, rolls, limit,
                                  cash=cash_limit, credit_until=credit_until)
             route = f"market/{quote(pid, safe='')}/offers"
             expiry = player["exs"]
@@ -579,13 +586,14 @@ class Manager:
             "kickoff": checkpoint, "squad_value": market_value, "trading_credit": credit,
             "projected_balance": projected_balance, "recovering_for_matchday": protected,
         }
-        ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
+        ranking = bid_options(candidates, projected, points, playing_time, decision_forecasts, matchups, rolls,
                               remaining_budget, seconds_to_checkpoint, cash=remaining_cash, credit_until=credit_until)
         market_scores = market_ratings(market, selectable, points, playing_time, forecasts, matchups)
         ranked_by_id = {bid.action.key: bid for bid in ranking}
         for player in market:
             pid = str(player["i"])
             rating = market_scores[pid]
+            rating["recent_matches"] = recent_matches.get(pid, [])
             bid = ranked_by_id.get(pid)
             if bid:
                 rating.update({
@@ -617,7 +625,7 @@ class Manager:
             projected.append(next(player for player in candidates if str(player["i"]) == best.action.key))
             candidates = [p for p in candidates if str(p["i"]) != best.action.key
                           and max(p["mv"], p.get("prc", p.get("price"))) <= remaining_budget]
-            ranking = bid_options(candidates, projected, points, playing_time, forecasts, matchups, rolls,
+            ranking = bid_options(candidates, projected, points, playing_time, decision_forecasts, matchups, rolls,
                                   remaining_budget, seconds_to_checkpoint, cash=remaining_cash, credit_until=credit_until)
 
         names = {str(player["i"]): player_name(player) for player in [*market, *squad]}
@@ -694,7 +702,7 @@ class Manager:
                     credited = updated_budget > budget
                     budget = updated_budget
                 while self.live and credited and budget < locked_funds and time.time() < checkpoint:
-                    options = sales_options(recovery_squad, remaining_squad, playing_time, points, forecasts,
+                    options = sales_options(recovery_squad, remaining_squad, playing_time, points, decision_forecasts,
                                             True, locked_funds - budget, matchups)
                     extra_sale = next((p for p in options if not any((kind, p.action.key) in keys
                                        for kind in ("sell", "accept"))), None)

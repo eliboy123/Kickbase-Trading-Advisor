@@ -1,6 +1,6 @@
 """Read-only Kickbase data displayed by the manager dashboard."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import re
 from statistics import median
@@ -156,7 +156,7 @@ def trade_history(feed, own_name):
     return sorted(history, key=lambda item: item["date"] or "", reverse=True)
 
 
-def next_day_trend(history, current_value, today):
+def next_day_trend(history, current_value, today, *, allow_sparse=False):
     values = {}
     for item in history:
         try:
@@ -166,12 +166,13 @@ def next_day_trend(history, current_value, today):
             continue
         if value and day <= today:
             values[day] = value
-    days = sorted(values)[-4:]
-    if len(days) < 3 or (today - days[-1]).days > 2:
+    days = sorted(values)[-(5 if allow_sparse else 4):]
+    if len(days) < 2 or (today - days[-1]).days > 2:
         return None
-    changes = [values[end] - values[start] for start, end in zip(days, days[1:])
-               if (end - start).days == 1]
-    return max(0, current_value + round(median(changes))) if len(changes) >= 2 else None
+    max_gap = 3 if allow_sparse else 1
+    changes = [(values[end] - values[start]) / (end - start).days
+               for start, end in zip(days, days[1:]) if (end - start).days <= max_gap]
+    return max(0, current_value + round(median(changes))) if len(changes) >= (1 if allow_sparse else 2) else None
 
 
 def offer_list(payload):
@@ -193,6 +194,12 @@ class Overview:
             CREATE TABLE IF NOT EXISTS overview_cache (
                 scope TEXT NOT NULL, resource TEXT NOT NULL, checked INTEGER NOT NULL,
                 payload TEXT NOT NULL, PRIMARY KEY (scope, resource)
+            )
+        """)
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS market_value_observations (
+                scope TEXT NOT NULL, player TEXT NOT NULL, day TEXT NOT NULL, value INTEGER NOT NULL,
+                PRIMARY KEY (scope, player, day)
             )
         """)
         self.db.commit()
@@ -220,29 +227,62 @@ class Overview:
         return (json.loads(row[1]), row[0]) if row and stale else (None, None)
 
     def forecasts(self, token, players, advisor, today, now, *, seconds=15):
+        values = {str(player["i"]): value for player in players if (value := euro_amount(player.get("mv")))}
+        oldest = (today - timedelta(days=7)).isoformat()
+        self.db.execute("DELETE FROM market_value_observations WHERE scope = ? AND day < ?", (self.scope, oldest))
+        self.db.executemany("""
+            INSERT INTO market_value_observations (scope, player, day, value) VALUES (?, ?, ?, ?)
+            ON CONFLICT (scope, player, day) DO UPDATE SET value = excluded.value
+        """, ((self.scope, pid, today.isoformat(), value) for pid, value in values.items()))
+        self.db.commit()
+        observations = {}
+        for pid, day, value in self.db.execute("""
+            SELECT player, day, value FROM market_value_observations WHERE scope = ?
+        """, (self.scope,)):
+            observations.setdefault(pid, []).append({"date": day, "mv": value})
+
         deadline = time.monotonic() + seconds
         forecasts = {}
-        for player in players:
-            pid = str(player["i"])
-            value = euro_amount(player.get("mv"))
-            if not value:
-                continue
+        for pid, value in values.items():
             if pid in advisor:
                 forecasts[pid] = (round(advisor[pid]), "advisor")
                 continue
             history, _ = self.cached(
-                f"market-history:{self.competition}:{pid}", 21600,
-                lambda: get_player_market_value(
-                    token, self.competition, quote(pid, safe=""), 7,
-                    timeframe=92, retry_rate_limits=False, timeout=3,
-                ),
+                f"forecast-history:{self.competition}:{pid}", 21600,
+                lambda: self.market_history(token, pid, value, today),
                 now, deadline, stale=True,
             )
-            estimate = next_day_trend(history, value, today) if history else None
+            samples = [*observations.get(pid, []), *(history or [])]
+            estimate = next_day_trend(samples, value, today)
             if estimate is not None:
                 forecasts[pid] = (estimate - value, "trend")
+            else:
+                estimate = next_day_trend(samples, value, today, allow_sparse=True)
+                if estimate is not None:
+                    forecasts[pid] = (estimate - value, "sparse_trend")
         self.db.commit()
         return forecasts
+
+    def market_history(self, token, pid, value, today):
+        player = quote(pid, safe="")
+        league = self.base.rsplit("/", 1)[-1]
+        try:
+            history = get_player_market_value(token, self.competition, player, 7, league_id=league,
+                                              timeframe=92, retry_rate_limits=False, timeout=3)
+        except requests.HTTPError as error:
+            if error.response is None or error.response.status_code not in (400, 403, 404):
+                raise
+            history = []
+        if next_day_trend(history, value, today) is not None:
+            return history
+        try:
+            competition_history = get_player_market_value(token, self.competition, player, 7,
+                                                          timeframe=92, retry_rate_limits=False, timeout=3)
+        except requests.HTTPError as error:
+            if error.response is None or error.response.status_code not in (400, 403, 404):
+                raise
+            return history
+        return [*competition_history, *history]
 
     def kickoff(self, token, today, now):
         deadline = time.monotonic() + 8
@@ -390,6 +430,8 @@ class Overview:
             change, source = forecasts.get(pid, (None, None))
             if value is not None and change is not None:
                 row["forecast"], row["forecast_source"] = max(0, value + change), source
+            elif value:
+                row["forecast"], row["forecast_source"] = value, "baseline"
         self.db.execute("DELETE FROM overview_cache WHERE scope = ? AND checked < ?",
                         (self.scope, now - 7 * 86400))
         self.db.commit()

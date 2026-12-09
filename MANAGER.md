@@ -69,7 +69,9 @@ Die Daten der Kandidaten werden pro Spieler und Tag im SQLite-Volume zwischenges
 
 **Aktuelle Startelf** und **Bank** zeigen die in Kickbase gespeicherte Aufstellung. Die separate geplante Elf zeigt die Auswahl des Managers. Der Punkteschnitt verwendet bis zu fünf erfasste Spieltage vor dem aktuellen Kalendertag. Die Zahl der verfügbaren Spiele steht neben dem Schnitt.
 
-Der Transfermarkt zeigt den aktuellen Marktwert, den Angebotspreis und den geschätzten Marktwert für morgen. Eine aktuelle Prognose aus `forecast.csv` hat Vorrang. Wenn sie fehlt, wird der aktuelle Marktwert mit dem Median der letzten aufeinanderfolgenden Tagesänderungen fortgeschrieben. Bei zu wenig Historie bleibt die Anzeige leer. Die Quelle steht pro Spieler in der Tabelle.
+Der Transfermarkt zeigt den aktuellen Marktwert, den Angebotspreis und die tatsächlich erzielten Punkte der letzten bis zu fünf abgeschlossenen Spiele. Die Punkte stehen einzeln, mit dem jüngsten Spiel zuerst. Der Punktescore bleibt eine separate Bewertung.
+
+Für den Marktwert von morgen hat eine aktuelle Prognose aus `forecast.csv` Vorrang. Für weitere Spieler kombiniert der Manager die Kickbase-Historie aus der Liga oder dem Wettbewerb mit eigenen täglichen Marktwertbeobachtungen. Die Quelle steht pro Spieler in der Tabelle. Bei wenigen Messwerten erscheint ein entsprechend gekennzeichneter Trend nur im Dashboard. Falls kein Trend ableitbar ist, zeigt das Dashboard den aktuellen Marktwert als Basiswert an.
 
 Die Bewertung erfasst auch Spieler außerhalb des aktuellen Gebotsbudgets und Spieler mit offenen eigenen Geboten. Der angezeigte Trading-Score basiert auf dem höheren Wert aus Marktwert und Angebotspreis. Der Manager prüft seine tatsächlichen Gebote separat mit dem vorgesehenen Aufschlag. Die Spalte **Gebotsstatus** zeigt, warum ein Spieler im aktuellen Zyklus als Kaufkandidat infrage kommt oder herausfällt.
 
