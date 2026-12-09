@@ -17,15 +17,16 @@
       </div>
     </header>
     <p id="manual-status" role="status" hidden></p>
-    <dialog id="manual-dialog">
+    <dialog id="manual-dialog" aria-labelledby="manual-title">
       <form id="manual-form">
-        <h2>Durchlauf jetzt starten?</h2>
+        <h2 id="manual-title">Durchlauf jetzt starten?</h2>
         <p id="manual-confirmation"></p>
         <label for="control-token">Zugriffscode</label>
         <input id="control-token" type="password" autocomplete="off" required>
         <div class="controls">
           <button id="manual-cancel" type="button">Abbrechen</button>
-          <button type="submit">Jetzt starten</button>
+          <button type="submit">Mit Spielregeln starten</button>
+          <button id="manual-gemini" type="submit" hidden>Mit Gemini starten</button>
         </div>
       </form>
     </dialog>

@@ -127,11 +127,11 @@ class RunSchedule:
         self.running = False
         self.pending = False
 
-    def request(self):
+    def request(self, *, use_gemini=False):
         with self.condition:
             if self.pending or self.running:
                 return "busy"
-            self.pending = True
+            self.pending = "gemini" if use_gemini else True
             self.condition.notify()
             return "accepted"
 
@@ -141,7 +141,7 @@ class RunSchedule:
             return {
                 "interval": self.interval,
                 "next_run_at": int(time.time() + max(0, next_deadline - time.monotonic())),
-                "busy": self.pending or self.running,
+                "busy": bool(self.pending or self.running),
             }
 
     def update_interval(self, minutes):
@@ -175,7 +175,7 @@ class RunSchedule:
                 if remaining > 0 and not self.pending:
                     self.condition.wait(timeout=remaining)
                     continue
-                manual = self.pending and remaining > 0
+                manual = self.pending if remaining > 0 else False
                 if manual:
                     self.pending = False
                 elif self.deadline <= now:
@@ -224,9 +224,17 @@ class Manager:
                 account TEXT NOT NULL, league TEXT NOT NULL, number INTEGER NOT NULL,
                 started INTEGER NOT NULL, state TEXT NOT NULL, source TEXT NOT NULL,
                 requested INTEGER NOT NULL DEFAULT 0, reason TEXT, snapshot TEXT,
+                manual INTEGER NOT NULL DEFAULT 0, gemini_actions INTEGER,
                 PRIMARY KEY (account, league, number)
             )
         """)
+        cycle_columns = {row[1] for row in self.db.execute("PRAGMA table_info(cycles)")}
+        if "manual" not in cycle_columns:
+            with self.db:
+                self.db.execute("ALTER TABLE cycles ADD COLUMN manual INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE cycles SET manual = 1 WHERE source = 'manual'")
+        if "gemini_actions" not in cycle_columns:
+            self.db.execute("ALTER TABLE cycles ADD COLUMN gemini_actions INTEGER")
         self.db.execute("""
             CREATE TABLE IF NOT EXISTS transfer_priority (
                 account TEXT NOT NULL, league TEXT NOT NULL, player TEXT NOT NULL, name TEXT NOT NULL,
@@ -313,16 +321,20 @@ class Manager:
         )
         self.db.commit()
 
-    def decide(self, number, now, use_gemini, formations, sales, bids, finance, fallback_bids, names, playing_time):
+    def decide(self, number, now, use_gemini, formations, sales, bids, finance, fallback_bids, names, playing_time,
+               *, force_gemini=False):
         sale_index = 0 if sales else -1
         fallback = (sale_index, 0 if formations[sale_index] else -1, fallback_bids)
         if not use_gemini:
             return (*fallback, "rules")
-        if not sales and not bids and len(formations[-1]) <= 1:
-            self.record_cycle(number, source="rules", reason="Keine Auswahl zwischen mehreren Spielaktionen.")
-            return (*fallback, "rules")
+        if not sales and not bids and len(formations[-1]) <= (0 if force_gemini else 1):
+            source = "gemini_skipped" if force_gemini else "rules"
+            reason = ("Keine zulässigen Gebote, Direktverkäufe oder Aufstellungen." if force_gemini
+                      else "Keine Auswahl zwischen mehreren Spielaktionen.")
+            self.record_cycle(number, source=source, reason=reason)
+            return (*fallback, source)
 
-        source = "fallback"
+        source = "gemini_skipped" if force_gemini else "fallback"
         explanation = "Gemini-Schlüssel fehlt."
         requests_today = self.db.execute(
             "SELECT COUNT(*) FROM cycles WHERE requested = 1 AND started > ?", (now - 86400,)
@@ -362,7 +374,7 @@ class Manager:
                 # The provider URL, key, and raw response are never passed to logs or the UI.
                 explanation = str(error) if str(error).startswith("Gemini HTTP ") else "Gemini nicht verfügbar oder Antwort ungültig."
         self.record_cycle(number, source=source, reason=explanation)
-        LOG.info("Regelbasierter Ersatzlauf: %s", explanation)
+        LOG.info("Gemini-Lauf ohne Ausführung: %s" if force_gemini else "Regelbasierter Ersatzlauf: %s", explanation)
         return (*fallback, source)
 
     def connect(self):
@@ -417,30 +429,38 @@ class Manager:
                 )
         LOG.info("sent %s %s (Entscheidung: %s)", action.kind, action.key, decision_source)
 
-    def cycle(self, manual=False):
+    def cycle(self, manual=False, *, force_gemini=False):
         now = int(time.time())
         number, scheduled_count = self.db.execute("""
             SELECT COALESCE(MAX(number), 0) + 1,
-                   COUNT(CASE WHEN source != 'manual' THEN 1 END)
+                   COUNT(CASE WHEN manual = 0 THEN 1 END)
             FROM cycles WHERE account = ? AND league = ?
         """, (self.account_key, self.league)).fetchone()
-        use_gemini = not manual and scheduled_count % 2 == 1
-        source = "manual" if manual else "scheduled" if use_gemini else "rules"
+        use_gemini = force_gemini or (not manual and scheduled_count % 2 == 1)
+        source = "scheduled" if use_gemini else "manual" if manual else "rules"
         if manual:
-            LOG.info("Manueller Durchlauf gestartet.")
+            LOG.info("Manueller Durchlauf mit %s gestartet.", "Gemini" if force_gemini else "Spielregeln")
         self.db.execute("""
-            INSERT INTO cycles (account, league, number, started, state, source)
-            VALUES (?, ?, ?, ?, 'running', ?)
-        """, (self.account_key, self.league, number, now, source))
+            INSERT INTO cycles (account, league, number, started, state, source, manual)
+            VALUES (?, ?, ?, ?, 'running', ?, ?)
+        """, (self.account_key, self.league, number, now, source, manual))
         self.db.commit()
+        last_action = self.db.execute("SELECT COALESCE(MAX(rowid), 0) FROM actions").fetchone()[0]
+        fields = {"state": "done"}
         try:
-            self.play_cycle(number, now, use_gemini)
+            self.play_cycle(number, now, use_gemini, force_gemini=force_gemini)
         except Exception:
-            self.record_cycle(number, state="error")
+            fields["state"] = "error"
             raise
-        self.record_cycle(number, state="done")
+        finally:
+            if use_gemini:
+                fields["gemini_actions"] = self.db.execute("""
+                    SELECT COUNT(*) FROM actions WHERE rowid > ? AND account = ? AND league = ?
+                    AND decision_source = 'gemini' AND state = ?
+                """, (last_action, self.account_key, self.league, "sent" if self.live else "simulated")).fetchone()[0]
+            self.record_cycle(number, **fields)
 
-    def play_cycle(self, number, now, use_gemini):
+    def play_cycle(self, number, now, use_gemini, *, force_gemini=False):
         if self.token is None:
             self.connect()
         try:
@@ -674,8 +694,13 @@ class Manager:
         if protected:
             formations = {index: options[:1] for index, options in formations.items()}
         sale_index, formation_index, bids, decision_source = self.decide(
-            number, now, use_gemini, formations, sale_choices, model_bids, finance, fallback_bids, names, playing_time
+            number, now, use_gemini, formations, sale_choices, model_bids, finance, fallback_bids, names, playing_time,
+            force_gemini=force_gemini,
         )
+        execute_actions = not force_gemini or decision_source == "gemini"
+        if not execute_actions:
+            sale_index, formation_index = -1, -1
+            bids, replacements, cancellations = [], [], []
         sale = sale_choices[sale_index] if sale_index >= 0 else None
         remaining_squad = [p for p in selectable if not sale or str(p["i"]) != sale.action.key]
         lineup = formations[sale_index][formation_index][0] if formation_index >= 0 else None
@@ -707,6 +732,8 @@ class Manager:
             "players": names,
         }
         try:
+            if not execute_actions:
+                return
             for action in cancellations:
                 try:
                     self.execute(action, int(time.time()))
@@ -851,7 +878,7 @@ def main():
             while True:
                 manual = schedule.wait()
                 try:
-                    manager.cycle(manual=manual)
+                    manager.cycle(manual=bool(manual), force_gemini=manual == "gemini")
                 except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError, RuntimeError) as error:
                     LOG.error("Zyklus abgebrochen: %s", error)
                     if args.once:

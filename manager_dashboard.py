@@ -28,7 +28,7 @@ def read_status(database, account, league, mode, llm_enabled):
     with closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         cycles = [dict(row) for row in db.execute("""
-            SELECT number, started, state, source, reason FROM cycles
+            SELECT number, started, state, source, reason, manual, gemini_actions FROM cycles
             WHERE account = ? AND league = ? ORDER BY number DESC LIMIT 20
         """, (account, league))]
         snapshot = db.execute("""
@@ -70,7 +70,7 @@ def start_dashboard(database, account, league, mode, llm_key, schedule, control_
 
         def do_POST(self):
             path = urlsplit(self.path).path
-            if path not in ("/api/run", "/api/chat", "/api/interval"):
+            if path not in ("/api/run", "/api/run/gemini", "/api/chat", "/api/interval"):
                 self.send_error(404)
             elif not control_bytes or (path == "/api/chat" and not chat_enabled):
                 self.send_error(403)
@@ -82,8 +82,10 @@ def start_dashboard(database, account, league, mode, llm_key, schedule, control_
                 self.handle_chat()
             elif path == "/api/interval":
                 self.handle_interval()
+            elif path == "/api/run/gemini" and not llm_key:
+                self.send_error(503)
             else:
-                result = schedule.request()
+                result = schedule.request(use_gemini=path == "/api/run/gemini")
                 if result == "busy":
                     self.send_error(409)
                 else:

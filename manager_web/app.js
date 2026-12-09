@@ -6,7 +6,7 @@ const formatTime = (time) => new Date(time * 1000).toLocaleTimeString("de-DE", {
 const formatDate = (time) => new Date(time * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Berlin" });
 const sourceNames = {
   rules: "Spielregeln", manual: "Manuell · Spielregeln", gemini: "Von Gemini entschieden", fallback: "Spielregeln · Ersatzlauf",
-  gemini_pending: "Gemini läuft", scheduled: "Gemini vorgesehen"
+  gemini_pending: "Gemini läuft", gemini_skipped: "Gemini-Lauf ohne Ausführung", scheduled: "Gemini vorgesehen"
 };
 const decisionNames = { gemini: "Gemini", rules: "Spielregeln", fallback: "Spielregeln · Ersatzlauf" };
 const actionNames = {
@@ -146,16 +146,29 @@ function renderPriority(priority, scores) {
   showNotice("transfer-priority", priority ? [`Transferpriorität ${priority.name}`, status].filter(Boolean).join(" · ") : "");
 }
 
+function geminiActionCount(cycle, mode) {
+  if (cycle.source !== "gemini" || cycle.gemini_actions == null) return "";
+  if (cycle.gemini_actions === 0) {
+    return mode === "live" ? "Keine von Kickbase bestätigte Gemini-Aktion" : "Keine simulierte Gemini-Aktion";
+  }
+  const action = cycle.gemini_actions === 1 ? "Aktion" : "Aktionen";
+  return mode === "live"
+    ? `${cycle.gemini_actions} ${action} von Kickbase bestätigt`
+    : `${cycle.gemini_actions} ${action} simuliert`;
+}
+
 function render(data) {
   const snapshot = data.snapshot;
   const last = data.cycles[0];
   latestCycle = last?.number ?? 0;
   if (manualAfter !== null) {
-    const manual = data.cycles.find((cycle) => cycle.source === "manual" && cycle.number > manualAfter);
+    const manual = data.cycles.find((cycle) => cycle.manual && cycle.number > manualAfter);
     if (manual?.state === "done" || manual?.state === "error") {
-      set("manual-status", manual.state === "done"
-        ? "Manueller Durchlauf abgeschlossen."
-        : "Manueller Durchlauf abgebrochen. Details stehen im App-Log.");
+      const result = manual.state === "error" ? "Manueller Durchlauf abgebrochen. Details stehen im App-Log."
+        : manual.source === "gemini_skipped" ? sourceNames.gemini_skipped
+        : manual.source === "gemini" ? "Gemini-Lauf abgeschlossen"
+        : "Manueller Durchlauf abgeschlossen.";
+      set("manual-status", [result, geminiActionCount(manual, data.mode), manual.reason].filter(Boolean).join(" · "));
       manualAfter = null;
     }
   }
@@ -166,6 +179,7 @@ function render(data) {
     ? "Der Manager kann jetzt echte Aktionen in dieser Liga ausführen."
     : "Der Manager protokolliert die geplanten Aktionen im Testmodus.");
   el("manual-run").hidden = !data.manual_enabled;
+  el("manual-gemini").hidden = !data.llm_enabled;
   el("manual-run").disabled = data.busy || requestInProgress;
   set("budget", snapshot ? euros.format(snapshot.available) : "–");
   set("market", snapshot?.market_count ?? "–");
@@ -242,7 +256,7 @@ function render(data) {
     item.append(time, `Lauf ${cycle.number} · ${sourceNames[cycle.source]}`);
     const status = document.createElement("p");
     const state = { running: "Läuft", error: "Abgebrochen", done: "Abgeschlossen" };
-    status.textContent = [state[cycle.state], cycle.reason].filter(Boolean).join(" · ");
+    status.textContent = [state[cycle.state], geminiActionCount(cycle, data.mode), cycle.reason].filter(Boolean).join(" · ");
     item.append(status);
     return item;
   }));
@@ -275,20 +289,22 @@ dialog.addEventListener("close", () => el("manual-form").reset());
 el("manual-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const token = el("control-token").value.trim();
+  const useGemini = event.submitter === el("manual-gemini");
   const after = latestCycle;
   dialog.close();
   requestInProgress = true;
   el("manual-run").disabled = true;
   try {
-    const response = await fetch("/api/run", {
+    const response = await fetch(useGemini ? "/api/run/gemini" : "/api/run", {
       method: "POST",
       headers: { "X-Kickbase-Control": token },
     });
     const messages = {
-      202: "Manueller Durchlauf angefordert.",
+      202: useGemini ? "Gemini-Lauf angefordert." : "Manueller Durchlauf angefordert.",
       401: "Der Zugriffscode stimmt nicht.",
       403: "Der manuelle Start ist für diese Seite gesperrt.",
       409: "Ein Durchlauf läuft bereits oder wurde angefordert.",
+      503: "Gemini-Schlüssel fehlt.",
     };
     if (response.status === 202) manualAfter = after;
     set("manual-status", messages[response.status] ?? "Manueller Start fehlgeschlagen.");
