@@ -8,6 +8,112 @@ import pandas as pd
 from kickbase_api.config import BASE_URL, get_json_with_token
 from kickbase_api.user import get_username
 
+import math
+
+def _forecast(model, baseline, history):
+    if model == "raw" or not history:
+        return baseline
+    rows = history[-3:] if model == "recent3" else history
+    total = sum(b for _, b, _ in rows)
+    actual = sum(y for _, _, y in rows)
+    if model == "additive":
+        return baseline + (actual-total)/len(rows)
+    if total <= 0:
+        return baseline
+    if model == "shrink":
+        prior = 2*total/len(rows)
+        return baseline*(actual+prior)/(total+prior)
+    return baseline*actual/total
+
+def run_point_calibration(conn, key, completed, get, stamp, days):
+    models = ("raw","ratio","recent3","additive","shrink")
+    conn.execute("""CREATE TABLE IF NOT EXISTS point_forecasts (
+        league TEXT, season TEXT, manager TEXT, day INTEGER, captured TEXT,
+        baseline REAL, model TEXT, expected REAL, selected INTEGER,
+        training_rounds INTEGER, PRIMARY KEY(league,season,manager,day,captured,model))""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS verified_snapshot_results (
+        league TEXT, season TEXT, manager TEXT, day INTEGER, captured TEXT,
+        status TEXT, PRIMARY KEY(league,season,manager,day,captured))""")
+    snapshots = conn.execute("""SELECT s.day,s.captured,s.baseline,s.lineup_json,p.points
+        FROM lineup_snapshots s LEFT JOIN matchday_points p
+        ON p.league=s.league AND p.season=s.season AND p.manager=s.manager AND p.day=s.day
+        WHERE s.league=? AND s.season=? AND s.manager=? AND s.captured<s.deadline
+        ORDER BY s.day,s.captured""",key).fetchall()
+    history = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_squads'").fetchone():
+        for d,b,y in conn.execute("""SELECT h.day,h.baseline,p.points FROM historical_squads h
+            JOIN matchday_points p ON p.league=h.league AND p.season=h.season AND p.manager=h.manager AND p.day=h.day
+            WHERE h.league=? AND h.season=? AND h.manager=? AND h.lineup_status='api_manager_ids_verified'""",key):
+            if d in completed and b is not None and math.isfinite(b) and b>0:
+                history[d]=(d,b,y)
+    latest={}
+    for row in snapshots:
+        latest[row[0]]=row
+    for d,captured,b,raw,y in latest.values():
+        if d not in completed or y is None or b is None or not math.isfinite(b) or b<=0:
+            continue
+        saved=conn.execute("SELECT status FROM verified_snapshot_results WHERE league=? AND season=? AND manager=? AND day=? AND captured=?",(*key,d,captured)).fetchone()
+        status=saved[0] if saved else None
+        if status is None:
+            try:
+                payload=get(f"/leagues/{key[0]}/users/{key[2]}/teamcenter?dayNumber={d}")
+                own=[u for u in payload.get("us",[]) if str(u.get("i"))==key[2]]
+                official=[str(p) for p in own[0]["lp"] if p not in (None,0,"0","")] if len(own)==1 else []
+                selected=[str(p["player_id"]) for p in json.loads(raw)]
+                if not official or len(own)!=1 or own[0].get("mdp")!=y:
+                    continue
+                status="verified" if len(official)==len(selected)==11 and len(set(selected))==11 and set(official)==set(selected) else "different_lineup"
+                conn.execute("INSERT OR REPLACE INTO verified_snapshot_results VALUES (?,?,?,?,?,?)",(*key,d,captured,status))
+            except Exception:
+                continue
+        if status=="verified":
+            history[d]=(d,b,y)
+    ordered=sorted(history.values())
+    def prior_for(target):
+        # Exclude rounds not fully finished before target kickoff, including postponements.
+        target_games=days.get(target,[])
+        if not target_games:
+            return []
+        cutoff=min(dt for dt,_ in target_games)
+        return [r for r in ordered if r[0]<target and days.get(r[0]) and
+                max(dt for dt,_ in days[r[0]]) < cutoff and
+                (cutoff-max(dt for dt,_ in days[r[0]])).total_seconds()>=10800]
+    errors={m:[] for m in models}
+    for d,b,y in ordered:
+        prior=prior_for(d)
+        if len(prior)<4:
+            continue
+        for m in models:
+            errors[m].append(abs(y-_forecast(m,b,prior)))
+    scores={m:sum(v)/len(v) for m,v in errors.items() if v}
+    print("\n=== POINT MODEL WALK-FORWARD ===")
+    print(pd.DataFrame([{"model":m,"test_rounds":len(errors[m]),"MAE":round(scores[m],2) if m in scores else None} for m in models]).to_string(index=False))
+    print("Retrospective baselines and verified archived lineups; model selection scores are not an independent holdout.")
+    for d,captured,b,raw,y in latest.values():
+        if d in completed or captured!=stamp or b is None or not math.isfinite(b):
+            continue
+        prior=prior_for(d)
+        # Re-evaluate candidate models only using rounds preceding the forecast.
+        eligible={m:[] for m in models}
+        for td,tb,ty in prior:
+            h=prior_for(td)
+            if len(h)>=4:
+                for m in models:
+                    eligible[m].append(abs(ty-_forecast(m,tb,h)))
+        chosen=min(models,key=lambda m:sum(eligible[m])/len(eligible[m])) if len(eligible["raw"])>=4 else ("ratio" if len(prior)>=4 else "raw")
+        print(f"\n=== CALIBRATED MATCHDAY FORECAST ===\nST {d}: baseline={b}; selected={chosen}; training_rounds={len(prior)}")
+        for m in models:
+            pred=round(_forecast(m,b,prior),1)
+            conn.execute("INSERT OR IGNORE INTO point_forecasts VALUES (?,?,?,?,?,?,?,?,?,?)",(*key,d,captured,b,m,pred,int(m==chosen),len(prior)))
+            print(f"{m}: {pred}"+(" [selected]" if m==chosen else ""))
+    print("\n=== ARCHIVED CALIBRATED FORECAST RESULTS ===")
+    print(pd.read_sql_query("""SELECT f.day,f.model,f.expected,p.points AS actual,
+        p.points-f.expected AS error FROM point_forecasts f
+        JOIN verified_snapshot_results v ON v.league=f.league AND v.season=f.season AND v.manager=f.manager AND v.day=f.day AND v.captured=f.captured AND v.status='verified'
+        JOIN matchday_points p ON p.league=f.league AND p.season=f.season AND p.manager=f.manager AND p.day=f.day
+        WHERE f.league=? AND f.season=? AND f.manager=? AND f.selected=1
+        ORDER BY f.day""",conn,params=key).to_string(index=False))
+
 def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=None, season_key=None):
     now = datetime.now(timezone.utc)
     season = season_key or str(now.year if now.month >= 7 else now.year - 1)
@@ -94,6 +200,7 @@ def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=N
                     print(f"ST {day}: matchday points field not verified; available fields: {sorted(rows[0].keys())}")
             except Exception as exc:
                 print(f"ST {day}: ranking unavailable ({type(exc).__name__})")
+        run_point_calibration(conn, key, completed, get, stamp, days)
         print("\n=== MY EXPECTED VS ACTUAL POINTS ===")
         report = conn.execute("""
         SELECT s.day, s.captured, s.baseline, p.points,
