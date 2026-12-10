@@ -294,6 +294,14 @@ except Exception as exc:
         print(str(exc))
     # Keep the existing market and squad report running.
 
+# Optional read-only matchday tracker; failures never interrupt existing reporting.
+try:
+    from features.matchday_tracker import run_matchday_tracker
+    run_matchday_tracker(token, league_id, competition_ids[0],
+                         squad_recommendations_df, locals().get("actual_df"))
+except Exception as exc:
+    print(f"Matchday tracker unavailable ({type(exc).__name__}); existing report continues.")
+
 # Read-only inventory of my open bids and own active market listings.
 own_bids_df, own_listings_df, transfer_unknown_df = personal_transfer_inventory(
     token, league_id, full_market_df, squad_recommendations_df
