@@ -185,18 +185,18 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
         live={ident(p.get("i")):p for p in squad}
     except Exception:
         live={}
-    # Optional locally generated competition workload file. Only accept explicitly
-    # dated, current observations; otherwise neutral and mark unknown.
     workload={}
     try:
-        path=Path("point_workload.json")
-        if path.is_file():
-            payload=json.loads(path.read_text())
-            captured=dt(payload["captured"])
-            if timedelta(0)<=datetime.now(timezone.utc)-captured<=timedelta(hours=24):
-                workload=payload["teams"]
-    except Exception:
-        pass
+        from features.espn_workload import collect_workload
+        table=get(f"/competitions/{competition_id}/table").get("it",[])
+        names={ident(t["tid"]):t["tn"] for t in table if t.get("tid") and t.get("tn")}
+        if not names:
+            raise ValueError("missing club names")
+        workload,failures=collect_workload(names,matches,day,datetime.now(timezone.utc))
+        print("\n=== ESPN WORKLOAD BY CLUB ===")
+        print(pd.DataFrame([dict(team=names.get(t,t),**{k:v for k,v in w.items() if k!="events"}) for t,w in workload.items()]).to_string(index=False,float_format=lambda x:f"{x:.1f}"))
+    except Exception as exc:
+        print("ESPN workload unavailable:",type(exc).__name__,str(exc))
     results=[]
     for _,p in archived_lineup.iterrows():
         pid=ident(p.get("player_id"))
@@ -215,15 +215,20 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
         absent=any(x in status for x in ("gesperrt","suspended","ausgeschlossen","ruled out")) or status.strip() in ("verletzt","injured")
         # No double counting: absence zero overrides playing time factor.
         availability=0.0 if absent else 1.0
-        rest=number(workload.get(team,{}).get("rest_hours")) if isinstance(workload.get(team),dict) else None
-        load=0.94 if rest is not None and 0<=rest<72 else 1.0
+        own_load=workload.get(team,{})
+        opp_load=workload.get(opp,{})
+        rest=number(own_load.get("rest_hours"))
+        load=0.94 if own_load.get("known") and rest is not None and 0<=rest<72 else 1.0
         factors=components(base,factor,home,prob,form,hist_prob,availability,load)
         # Compare live enhanced model separately; do not claim calibration improves it.
         row=dict(player_id=pid,name=name,team=team,opponent_team=opp,home=home,
                  start60_pct=prob*100 if prob is not None else None,
                  historical60_pct=hist_prob*100 if hist_prob is not None else None,
-                 availability_status=status,workload_known=rest is not None,
-                 rest_hours=rest,volatility=vol,**factors)
+                 availability_status=status,workload_known=bool(own_load.get("known")),
+                 rest_hours=rest,own_workload=own_load,opponent_workload=opp_load,
+                 opponent_rest_hours=number(opp_load.get("rest_hours")),
+                 played_7d=own_load.get("played_7d"),scheduled_7d=own_load.get("scheduled_7d"),
+                 extra_7d=own_load.get("extra_7d"),volatility=vol,**factors)
         results.append(row)
     for r in results:
         r["opposing_teammates"]=sum(1 for q in results if r["opponent_team"] and q["team"]==r["opponent_team"])
@@ -232,7 +237,7 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
         conn.execute("INSERT OR IGNORE INTO individual_point_forecasts VALUES (?,?,?,?,?,?,?,?,?,?)",
             (*key,day,stamp,r["player_id"],r["name"],round(r["combined"],1),r["raw"],json.dumps(r,allow_nan=False)))
     print("\n=== INDIVIDUAL MATCHDAY FORECAST (EXPERIMENTAL) ===")
-    cols=["name","raw","combined","opponent_factor","venue_factor","start60_pct","participation_factor","availability_factor","workload_factor","workload_known","opposing_teammates"]
+    cols=["name","raw","combined","opponent_factor","venue_factor","start60_pct","participation_factor","availability_factor","workload_factor","workload_known","rest_hours","played_7d","scheduled_7d","extra_7d","opponent_rest_hours","opposing_teammates"]
     print(pd.DataFrame(results)[cols].to_string(index=False,float_format=lambda x: f"{x:.3f}"))
     print(f"ST {day}: enhanced experimental total={sum(r['combined'] for r in results):.1f}; raw={sum(r['raw'] for r in results):.1f}")
     pairs=sum(r["opposing_teammates"] for r in results)//2
