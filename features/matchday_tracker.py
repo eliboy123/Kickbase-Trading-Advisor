@@ -62,11 +62,19 @@ def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=N
             deadline, day = upcoming[0]
             # Do not archive next round while a prior round is still underway.
             active = any(min(dt for dt, _ in games) <= now and d not in completed for d, games in days.items())
-            if not active and len(actual_df) <= 11 and actual_df["player_id"].astype(str).is_unique:
-                points = pd.to_numeric(actual_df["last5_avg_points"], errors="coerce")
-                baseline = float(points.sum()) if len(points) == 11 and points.notna().all() else None
+            if not active and 0 < len(actual_df) <= 11 and actual_df["player_id"].astype(str).is_unique:
+                points = pd.to_numeric(actual_df.get("last5_avg_points", pd.Series(index=actual_df.index, dtype=float)), errors="coerce")
+                import numpy as np
+                points = points.replace([np.inf, -np.inf], np.nan)
+                known = points.dropna()
+                fallback = round(max(0.0, float(known.mean())) * 0.5, 1) if len(known) else 40.0
+                archived_lineup = actual_df.copy()
+                archived_lineup["expected_points"] = points.fillna(fallback)
+                archived_lineup["expected_source"] = ["local_last5" if pd.notna(p) else ("fallback_half_lineup_mean" if len(known) else "fallback_fixed_40") for p in points]
+                baseline = round(float(archived_lineup["expected_points"].sum()), 1)
+                print(f"Expected points: {len(known)}/{len(points)} players with observed last5; {points.isna().sum()} estimated; {11-len(points)} vacant slots")
                 conn.execute("INSERT OR IGNORE INTO lineup_snapshots VALUES (?,?,?,?,?,?,?,?,?)",
-                    (*key, day, stamp, deadline.isoformat(), squad_df.to_json(orient="records"), actual_df.to_json(orient="records"), baseline))
+                    (*key, day, stamp, deadline.isoformat(), squad_df.to_json(orient="records"), archived_lineup.to_json(orient="records"), baseline))
                 print(f"\n=== MY MATCHDAY SQUAD ARCHIVE ===\nST {day}: saved {len(actual_df)} selected players before kickoff; baseline={baseline}")
         # Historical points are only accepted from explicitly matchday-specific mdp,
         # never from season totals. Unknown schema is reported, not guessed.
@@ -104,4 +112,4 @@ def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=N
         print("\n=== POINT PREDICTION ACCURACY ===")
         errors = [abs(r[4]) for r in report if r[4] is not None]
         print(f"Matched rounds: {len(errors)}; baseline MAE: {sum(errors)/len(errors) if errors else 'unavailable'}")
-        print("Baseline is the sum of last-five averages, not a calibrated forecast. Last pre-kickoff snapshot is not a verified locked lineup.")
+        print("Baseline sums last-five averages and labeled fallback estimates; empty slots count zero before penalties. Last pre-kickoff snapshot is not a verified locked lineup.")
