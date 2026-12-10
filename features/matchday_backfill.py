@@ -65,6 +65,39 @@ def player_metrics(cache, pid, cutoff, season):
     games = games.sort_values(["md","date"]).drop_duplicates("md", keep="last").tail(5)
     return (round(float(games.p.mean()),1) if len(games) else None, market, len(games))
 
+def expected_player(cache, pid, cutoff, season, get, history, competition_id=1):
+    avg, _, n = player_metrics(cache, pid, cutoff, season)
+    if avg is not None:
+        return avg, "local_last5", n
+    if pid not in history:
+        try:
+            history[pid] = get(f"/competitions/{competition_id}/players/{pid}/performance")
+        except Exception:
+            history[pid] = {}
+    games = {}
+    previous = {}
+    for item in (history[pid] or {}).get("it", []):
+        if item.get("n") != "Bundesliga":
+            continue
+        title = item.get("ti")
+        for game in item.get("ph", []):
+            try:
+                dt = timestamp(game["md"])
+                points = game.get("p")
+                if dt >= cutoff or str(game.get("mdst")) != "2" or type(points) not in (int,float):
+                    continue
+                if title == f"{season}/{int(season)+1}":
+                    games[dt] = points
+                elif title == f"{int(season)-1}/{season}":
+                    previous[dt] = points
+            except (KeyError,ValueError,TypeError):
+                continue
+    for values, source in ((games,"api_last5"),(previous,"api_previous_season")):
+        recent = [values[d] for d in sorted(values)[-5:]]
+        if recent:
+            return round(sum(recent)/len(recent),1),source,len(recent)
+    return None,"missing",0
+
 def main():
     load_dotenv()
     now = datetime.now(timezone.utc)
@@ -146,6 +179,11 @@ def main():
             PRIMARY KEY(league,season,manager))""")
         db.executemany("INSERT OR REPLACE INTO manager_names VALUES (?,?,?,?)",
             [(league,season,k,v) for k,v in names.items()])
+        db.execute("""CREATE TABLE IF NOT EXISTS historical_expected_players (
+            league TEXT, season TEXT, manager TEXT, day INTEGER, player_id TEXT,
+            name TEXT, expected REAL, source TEXT, prior_games INTEGER,
+            PRIMARY KEY(league,season,manager,day,player_id))""")
+        history={}
         print("\n=== HISTORICAL SQUAD BACKFILL ===")
         for day,cutoff in sorted(completed.items()):
             points=db.execute("SELECT points FROM matchday_points WHERE league=? AND season=? AND manager=? AND day=?",
@@ -189,10 +227,24 @@ def main():
                 avg,mv,n=player_metrics(cache,pid,cutoff,season)
                 details.append({"player_id":pid,"name":name,"prior_last5":avg,"prior_market_value":mv,"prior_games":n})
             baseline=None
-            if status=="api_manager_ids_verified" and len(lineup)==11:
-                vals=[player_metrics(cache,pid,cutoff,season)[0] for pid,_ in lineup]
-                if all(v is not None for v in vals):
-                    baseline=round(sum(vals),1)
+            if status=="api_manager_ids_verified":
+                estimates=[(pid,p,*expected_player(cache,pid,cutoff,season,get,history)) for pid,p in lineup]
+                known=[v for _,_,v,_,_ in estimates if v is not None]
+                fallback=round(max(0,sum(known)/len(known))*0.5,1) if known else 40.0
+                vals=[]
+                db.execute("DELETE FROM historical_expected_players WHERE league=? AND season=? AND manager=? AND day=?",(league,season,uid,day))
+                for pid,p,value,source,n in estimates:
+                    if value is None:
+                        value,source=fallback,"fallback_half_lineup_mean" if known else "fallback_fixed_40"
+                    name=p.get("n") or p.get("ln") or pid
+                    vals.append(value)
+                    db.execute("INSERT INTO historical_expected_players VALUES (?,?,?,?,?,?,?,?,?)",
+                        (league,season,uid,day,pid,name,value,source,n))
+                    if source!="local_last5":
+                        print(f"  Expected fallback: {name}: {value} ({source}, {n} games)")
+                baseline=round(sum(vals),1)
+                if len(lineup)<11:
+                    issues.append("incomplete lineup; unfilled slots contribute zero before any league penalties")
             db.execute("INSERT OR REPLACE INTO historical_squads VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (league,season,uid,day,cutoff.isoformat(),now.isoformat(),
                  json.dumps(details,ensure_ascii=False),json.dumps(issues),
