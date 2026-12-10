@@ -114,7 +114,7 @@ def run_point_calibration(conn, key, completed, get, stamp, days):
         WHERE f.league=? AND f.season=? AND f.manager=? AND f.selected=1
         ORDER BY f.day""",conn,params=key).to_string(index=False))
 
-def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=None, season_key=None):
+def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=None, season_key=None, market_df=None):
     now = datetime.now(timezone.utc)
     season = season_key or str(now.year if now.month >= 7 else now.year - 1)
     db = Path(os.getenv("KICKBASE_MATCHDAY_DB", "matchday_history.db"))
@@ -209,7 +209,7 @@ def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=N
         run_point_calibration(conn, key, completed, get, stamp, days)
         try:
             from features.individual_points import run_individual_model
-            run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,individual_lineup,individual_day,individual_deadline)
+            run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,individual_lineup,individual_day,individual_deadline,squad_df,market_df)
         except Exception as exc:
             print(f"Individual points model unavailable: {type(exc).__name__}: {exc}")
         print("\n=== MY EXPECTED VS ACTUAL POINTS ===")
