@@ -93,6 +93,29 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
       league TEXT, season TEXT, manager TEXT, day INTEGER, captured TEXT,
       payload TEXT, PRIMARY KEY(league,season,manager,day,captured));
     """)
+    conn.execute("""CREATE TABLE IF NOT EXISTS final_forecast_results (
+        league TEXT, season TEXT, manager TEXT, day INTEGER, captured TEXT,
+        player_id TEXT, expected REAL, actual REAL, error REAL,
+        PRIMARY KEY(league,season,manager,day,captured,player_id))""")
+    for d in sorted(completed):
+        saved=conn.execute("SELECT MAX(captured) FROM final_decisions WHERE league=? AND season=? AND manager=? AND day=?",(*key,d)).fetchone()[0]
+        if not saved:
+            continue
+        try:
+            payload=get(f"/leagues/{key[0]}/users/{key[2]}/teamcenter?dayNumber={d}")
+            own=[u for u in payload.get("us",[]) if ident(u.get("i"))==key[2]]
+            if len(own)!=1:
+                continue
+            official={ident(x) for x in own[0].get("lp",[]) if x is not None}
+            scores={ident(x.get("i")):number(x.get("p")) for x in payload.get("lp",[])}
+            for pid,pred in conn.execute("SELECT player_id,expected FROM final_player_forecasts WHERE league=? AND season=? AND manager=? AND day=? AND captured=? AND selected=1",(*key,d,saved)).fetchall():
+                if pid in official and scores.get(pid) is not None:
+                    y=scores[pid]
+                    conn.execute("INSERT OR REPLACE INTO final_forecast_results VALUES (?,?,?,?,?,?,?,?,?)",(*key,d,saved,pid,pred,y,y-pred))
+        except Exception as exc:
+            print("Final results unavailable:",type(exc).__name__)
+    print("\n=== FINAL PROSPECTIVE PLAYER ACCURACY ===")
+    print(pd.read_sql_query("SELECT COUNT(*) AS observations,AVG(ABS(error)) AS MAE,AVG(error) AS bias FROM final_forecast_results WHERE league=? AND season=? AND manager=?",conn,params=key).to_string(index=False,float_format=lambda x:f"{x:.2f}"))
     history=[]
     # Only historical completed matchdays; cached historical schedules use
     # actually played games, not historical injury/rotation guesses.
