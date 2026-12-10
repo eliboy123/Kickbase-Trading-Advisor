@@ -55,12 +55,12 @@ def player_metrics(cache, pid, cutoff, season):
     day = cutoff.astimezone(ZoneInfo("Europe/Berlin")).date()
     # Date-only cache cannot establish the hour of a same-day market update.
     dates = cache.loc[cache.player_id == pid]
-    dates = dates.loc[dates.date.notna() & (dates.date.dt.date < day)]
+    dates = dates.loc[dates.date.notna() & (dates.date < pd.Timestamp(day))]
     if dates.empty:
         return None, None, 0
     values = dates.loc[dates.mv.notna()].sort_values("date")
     market = float(values.iloc[-1].mv) if len(values) else None
-    games = dates.loc[dates.md.notna() & (dates.md.dt.date < day) &
+    games = dates.loc[dates.md.notna() & (dates.md < pd.Timestamp(day)) &
         (dates.md >= pd.Timestamp(f"{season}-08-01")) & dates.p.notna()]
     games = games.sort_values(["md","date"]).drop_duplicates("md", keep="last").tail(5)
     return (round(float(games.p.mean()),1) if len(games) else None, market, len(games))
