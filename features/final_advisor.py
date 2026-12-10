@@ -13,9 +13,9 @@ VERSION="final-v1"
 FORMATIONS={(3,4,3),(3,5,2),(4,3,3),(4,4,2),(4,5,1),(5,2,3),(5,3,2),(5,4,1)}
 
 def status_factor(p):
-    status=str(p.get("availability_status") or "").lower()
-    note=str(p.get("availability_note") or "").lower()
-    if any(x in status for x in ("sperre","gesperrt","suspended","reha","nicht im team","nicht in liga","abwesend")) or status.strip() in ("verletzt","injured"):
+    status=str(p.get("availability_status","")).lower()
+    note=str(p.get("availability_note","")).lower()
+    if any(x in status for x in ("rotsperre","gelbsperre","gelb-rot-sperre","gesperrt","suspended","reha","nicht im team","nicht in liga","abwesend","verletzt","injured")):
         return 0.0
     if any(x in status for x in ("angeschlagen","fraglich","doubtful")) or any(x in note for x in ("misses team training","individual training","illness","krank","fehlt im training")):
         return .80
@@ -204,6 +204,8 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
     # unvalidated contextual/participation uplift on top of it.
     all_rows=[]
     name_to_team={canonical(n):t for t,n in names.items()}
+    # Selected snapshot is authoritative for points and membership; use full roster metadata where available.
+    selected_rows={ident(p["player_id"]):p for p in archived_lineup.to_dict("records")}
     for group,frame in (("squad",squad_df),("market",market_df)):
         if frame is None or frame.empty:
             continue
@@ -213,6 +215,8 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
             if not pid or pid in seen or (group=="market" and pid in {r["player_id"] for r in all_rows}):
                 continue
             seen.add(pid)
+            if group=="squad" and pid in selected_rows:
+                p={**selected_rows[pid],**p}
             team=ident(p.get("team_id"))
             if team not in names:
                 team=name_to_team.get(canonical(p.get("team_name")))
@@ -222,7 +226,9 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
                 base=number(p.get("season_avg_points"))
                 source="season"
             if base is None:
-                base=40.0
+                base=number(selected_rows.get(pid,{}).get("expected_points"))
+                if base is None:
+                    base=40.0
                 source="fallback"
             opp,home,of,kickoff=context(matches,day,now,team)
             hp,form,vol=past_stats(cache,pid,now,key[1])
