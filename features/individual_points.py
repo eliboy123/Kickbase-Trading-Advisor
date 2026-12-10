@@ -108,7 +108,7 @@ def components(base, opp_factor, home, prob, form, historical_prob=None, availab
                 opponent_factor=opp,venue_factor=venue,participation_factor=participation,
                 availability_factor=availability,workload_factor=workload)
 
-def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,archived_lineup,day,deadline):
+def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,archived_lineup,day,deadline,squad_df=None,market_df=None):
     matches=fixtures(schedule)
     try:
         cache=read_cache()
@@ -186,6 +186,7 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
     except Exception:
         live={}
     workload={}
+    names={}
     try:
         from features.espn_workload import collect_workload
         table=get(f"/competitions/{competition_id}/table").get("it",[])
@@ -244,3 +245,9 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
     print(f"Opposing player pairs: {pairs}; not deducted from mean. Workload unknown for {sum(not r['workload_known'] for r in results)} players.")
     print("Use calibrated baseline as primary until prospective enhanced model is validated.")
     print("Fixture context missing for",sum(r["home"] is None for r in results),"players; historical participation missing for",sum(r["historical60_pct"] is None for r in results),"players.")
+
+    try:
+        from features.final_advisor import run_final
+        run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,deadline,squad_df,market_df,archived_lineup,competition_id)
+    except Exception as exc:
+        print(f"Final advisor unavailable: {type(exc).__name__}: {exc}")
