@@ -164,6 +164,17 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
             ow,op=known_at_cut(ow),known_at_cut(op)
             history.append(dict(day=d,base=float(b),actual=float(p["p"]),x=features(float(b),of,home,form,ow,op),
                                 load_known=bool(ow.get("known") and op.get("known"))))
+    # Incorporate genuinely archived observations for later rounds (not current data).
+    existing_days={r["day"] for r in history}
+    for d,raw,y in conn.execute("""SELECT f.day,f.payload,r.actual FROM final_forecast_results r
+        JOIN final_player_forecasts f ON f.league=r.league AND f.season=r.season AND f.manager=r.manager AND f.day=r.day AND f.captured=r.captured AND f.player_id=r.player_id
+        WHERE r.league=? AND r.season=? AND r.manager=?""",key):
+        if d in existing_days or d not in completed:
+            continue
+        p=json.loads(raw)
+        x=p.get("context_features")
+        if isinstance(x,list) and len(x)==5 and all(number(v) is not None for v in x) and number(p.get("raw")) is not None:
+            history.append(dict(day=d,base=p["raw"],actual=y,x=np.array(x),load_known=p.get("workload_known",False)))
     # Compare candidate ridge strengths on exactly the same observations.
     candidates=[("raw",None,False),("ridge_context",12000,False),("ridge_espn",12000,True),("ridge_espn_strong",48000,True)]
     days=sorted({r["day"] for r in history})
@@ -232,7 +243,7 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
             growth=number(p.get("predicted_mv_target"))
             risk=(vol if vol is not None else 60)+(1-availability)*80+(1-rotation)*50
             row=dict(player_id=pid,name=str(p.get("last_name") or pid),group=group,team=team,opponent=opp,
-                     position=int(number(p.get("position")) or 0),raw=base,source=source,expected=round(expected,2),
+                     position=int(number(p.get("position")) or 0),raw=base,source=source,expected=round(expected,2),context_features=x.tolist(),
                      risk=round(risk,2),mv=mv,listing_price=ask,daily_mv_change=growth,
                      points_per_million=round(expected/(mv/1e6),2) if mv and mv>0 else None,
                      points_per_asking_million=round(expected/(ask/1e6),2) if ask and ask>0 else None,
