@@ -233,8 +233,9 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
             (*key,day,stamp,r["player_id"],r["name"],round(r["combined"],1),r["raw"],json.dumps(r,allow_nan=False)))
     print("\n=== INDIVIDUAL MATCHDAY FORECAST (EXPERIMENTAL) ===")
     cols=["name","raw","combined","opponent_factor","venue_factor","start60_pct","participation_factor","availability_factor","workload_factor","workload_known","opposing_teammates"]
-    print(pd.DataFrame(results)[cols].to_string(index=False))
+    print(pd.DataFrame(results)[cols].to_string(index=False,float_format=lambda x: f"{x:.3f}"))
     print(f"ST {day}: enhanced experimental total={sum(r['combined'] for r in results):.1f}; raw={sum(r['raw'] for r in results):.1f}")
     pairs=sum(r["opposing_teammates"] for r in results)//2
     print(f"Opposing player pairs: {pairs}; not deducted from mean. Workload unknown for {sum(not r['workload_known'] for r in results)} players.")
     print("Use calibrated baseline as primary until prospective enhanced model is validated.")
+    print("Fixture context missing for",sum(r["home"] is None for r in results),"players; historical participation missing for",sum(r["historical60_pct"] is None for r in results),"players.")
