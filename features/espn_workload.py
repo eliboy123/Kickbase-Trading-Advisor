@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
+import os
 import re
 import unicodedata
 import tempfile
@@ -53,10 +54,11 @@ def parse_date(x):
 
 def daily(league,day):
     date=day.strftime("%Y%m%d")
-    cache=Path(tempfile.gettempdir())/"kickbase-espn-daily-v1"
+    cache=Path(os.getenv("KICKBASE_ESPN_CACHE",".espn_cache"))
     path=cache/f"{league}-{date}.json"
     try:
-        if 0<=time.time()-path.stat().st_mtime<3600:
+        ttl=7*86400 if day<datetime.now(timezone.utc).date()-timedelta(days=3) else 3600
+        if 0<=time.time()-path.stat().st_mtime<ttl:
             return parse_events(json.loads(path.read_text()))
     except (OSError,ValueError,TypeError):
         pass
@@ -110,7 +112,7 @@ def parse_events(payload):
         rows.append(dict(id=str(e["id"]),date=parse_date(comp.get("date") or e["date"]),teams=teams,state=state))
     return rows
 
-def collect_workload(names, fixtures, target_day, now, fetch=daily):
+def collect_workload(names, fixtures, target_day, now, fetch=daily, quiet=False):
     targets={t:m["date"] for m in fixtures if m["day"]==target_day for t in (m["home"],m["away"]) if t in names}
     if not targets:
         return {},["no target fixtures"]
@@ -169,7 +171,9 @@ def collect_workload(names, fixtures, target_day, now, fetch=daily):
                        last_league=rows[-1]["league"] if rows else None,
                        last_kickoff=rows[-1]["date"].isoformat() if rows else None,
                        events=[dict(id=r["id"],competition=r["league"],kickoff=r["date"].isoformat(),state=r["state"]) for r in rows])
-    print(f"ESPN schedule coverage: {len(mapping)}/{len(names)} mapped clubs; {len(jobs)-len(failures)}/{len(jobs)} date requests; {sum(v.get('known',False) for v in result.values())}/{len(targets)} complete workloads")
-    for err in failures:
-        print("ESPN source failure:",err)
+    if not quiet:
+        print(f"ESPN schedule coverage: {len(mapping)}/{len(names)} mapped clubs; {len(jobs)-len(failures)}/{len(jobs)} date requests; {sum(v.get('known',False) for v in result.values())}/{len(targets)} complete workloads")
+    if not quiet:
+        for err in failures:
+            print("ESPN source failure:",err)
     return result,failures
