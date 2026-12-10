@@ -153,32 +153,43 @@ def main():
             observed=points[0] if points else None
             members,issues=reconstruct(after,events,owner,cutoff)
             issues=warnings+issues
+            if events and cutoff < min(e[0] for e in events):
+                issues.append("deadline predates earliest available own transfer")
+            prior=db.execute("SELECT teamcenter_json FROM historical_squads WHERE league=? AND season=? AND manager=? AND day=?", (league,season,uid,day)).fetchone()
             data=None
             try:
-                data=get(f"/leagues/{league}/users/{uid}/teamcenter?dayNumber={day}")
+                data=json.loads(prior[0]) if prior and prior[0] else get(f"/leagues/{league}/users/{uid}/teamcenter?dayNumber={day}")
             except Exception as exc:
                 print(f"ST {day}: teamcenter unavailable ({type(exc).__name__})")
             status="unverified"
             lineup=[]
             if isinstance(data,dict):
-                lp=data.get("lp")
-                if isinstance(lp,list) and 0<len(lp)<=11 and all(isinstance(p,dict) for p in lp):
-                    ids=[str(p.get("i") or p.get("pi") or "") for p in lp]
-                    scores=[p.get("p") for p in lp]
-                    if all(ids) and len(set(ids))==len(ids):
-                        # Sum agreement is a cross-check, not proof of locked lineup.
-                        if observed is not None and all(type(p) is int for p in scores) and sum(scores)==observed:
-                            status="api_lineup_points_reconciled"
+                users=data.get("us") or []
+                own=[u for u in users if str(u.get("i"))==uid]
+                lp=data.get("lp") or []
+                if len(own)==1 and isinstance(own[0].get("lp"),list):
+                    official=[str(p) for p in own[0]["lp"] if p not in (None,0,"0","")]
+                    details_by_id={str(p.get("i") or p.get("pi")):p for p in lp if isinstance(p,dict)}
+                    api_points=own[0].get("mdp")
+                    if official and len(official)<=11 and len(set(official))==len(official):
+                        lineup=[(pid,details_by_id.get(pid,{})) for pid in official]
+                        if type(api_points) is int and observed==api_points:
+                            status="api_manager_ids_verified"
+                            if set(official)!=set(details_by_id):
+                                issues.append("teamcenter detail IDs differ; use manager-specific IDs")
+                            if not set(official).issubset(members):
+                                issues.append("transfer reconstruction incomplete")
                         else:
-                            status="api_lineup_unreconciled"
-                        lineup=list(zip(ids,lp))
-                print(f"ST {day}: teamcenter keys={sorted(data.keys())}; lineup={status}")
+                            status="api_manager_points_unverified"
+                    elif not official:
+                        status="api_lineup_unavailable"
+                print(f"ST {day}: lineup={status}")
             details=[]
             for pid,name in sorted(members.items(),key=lambda x:x[1]):
                 avg,mv,n=player_metrics(cache,pid,cutoff,season)
                 details.append({"player_id":pid,"name":name,"prior_last5":avg,"prior_market_value":mv,"prior_games":n})
             baseline=None
-            if status=="api_lineup_points_reconciled" and len(lineup)==11:
+            if status=="api_manager_ids_verified" and len(lineup)==11:
                 vals=[player_metrics(cache,pid,cutoff,season)[0] for pid,_ in lineup]
                 if all(v is not None for v in vals):
                     baseline=round(sum(vals),1)
