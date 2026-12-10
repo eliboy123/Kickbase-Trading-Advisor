@@ -164,6 +164,9 @@ def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=N
         """)
         key = (str(league_id), season, uid)
         stamp = now.isoformat()
+        individual_lineup = None
+        individual_day = None
+        individual_deadline = None
         if upcoming and actual_df is not None:
             deadline, day = upcoming[0]
             # Do not archive next round while a prior round is still underway.
@@ -178,6 +181,9 @@ def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=N
                 archived_lineup["expected_points"] = points.fillna(fallback)
                 archived_lineup["expected_source"] = ["local_last5" if pd.notna(p) else ("fallback_half_lineup_mean" if len(known) else "fallback_fixed_40") for p in points]
                 baseline = round(float(archived_lineup["expected_points"].sum()), 1)
+                individual_lineup = archived_lineup
+                individual_day = day
+                individual_deadline = deadline
                 print(f"Expected points: {len(known)}/{len(points)} players with observed last5; {points.isna().sum()} estimated; {11-len(points)} vacant slots")
                 conn.execute("INSERT OR IGNORE INTO lineup_snapshots VALUES (?,?,?,?,?,?,?,?,?)",
                     (*key, day, stamp, deadline.isoformat(), squad_df.to_json(orient="records"), archived_lineup.to_json(orient="records"), baseline))
@@ -201,6 +207,11 @@ def run_matchday_tracker(token, league_id, competition_id, squad_df, actual_df=N
             except Exception as exc:
                 print(f"ST {day}: ranking unavailable ({type(exc).__name__})")
         run_point_calibration(conn, key, completed, get, stamp, days)
+        try:
+            from features.individual_points import run_individual_model
+            run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,individual_lineup,individual_day,individual_deadline)
+        except Exception as exc:
+            print(f"Individual points model unavailable: {type(exc).__name__}: {exc}")
         print("\n=== MY EXPECTED VS ACTUAL POINTS ===")
         report = conn.execute("""
         SELECT s.day, s.captured, s.baseline, p.points,
