@@ -151,7 +151,7 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
             pred=components(b,factor,home,None,form)
             tests.append((d,float(p["p"]),pred))
     print("\n=== INDIVIDUAL MODEL HISTORICAL TEST ===")
-    print(pd.DataFrame([dict(model=m,players=len(tests),MAE=round(mean(abs(y-p[m]) for _,y,p in tests),2) if tests else None) for m in models]).to_string(index=False))
+    print(pd.DataFrame([dict(model=m,players=len(tests),MAE=round(mean(abs(y-p[m]) for _,y,p in tests),2) if tests else None) for m in models]).to_string(index=False,float_format=lambda x: f"{x:.2f}"))
     print("Retrospective fixed-factor test; live-only inputs not backtested. No independent holdout.")
     # Realized player points for last archived pre-deadline forecast, only if selected.
     for d in sorted(completed):
@@ -219,14 +219,14 @@ def run_individual_model(conn,key,completed,get,stamp,schedule,competition_id,ar
         load=0.94 if rest is not None and 0<=rest<72 else 1.0
         factors=components(base,factor,home,prob,form,hist_prob,availability,load)
         # Compare live enhanced model separately; do not claim calibration improves it.
-        row=dict(player_id=pid,name=name,team=team,opponent=opp,home=home,
+        row=dict(player_id=pid,name=name,team=team,opponent_team=opp,home=home,
                  start60_pct=prob*100 if prob is not None else None,
                  historical60_pct=hist_prob*100 if hist_prob is not None else None,
                  availability_status=status,workload_known=rest is not None,
                  rest_hours=rest,volatility=vol,**factors)
         results.append(row)
     for r in results:
-        r["opposing_teammates"]=sum(1 for q in results if r["opponent"] and q["team"]==r["opponent"])
+        r["opposing_teammates"]=sum(1 for q in results if r["opponent_team"] and q["team"]==r["opponent_team"])
         # Conflicts affect portfolio risk, not the mathematical sum of expectations.
         r["conflict_risk"]="opposing squads" if r["opposing_teammates"] else "none"
         conn.execute("INSERT OR IGNORE INTO individual_point_forecasts VALUES (?,?,?,?,?,?,?,?,?,?)",
