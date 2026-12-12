@@ -109,17 +109,19 @@ def get_player_performance(token, competition_id, player_id, last_pfm_values, pl
     result = []
     for m in performance_values:
         # Extract minutes played, handling possible formats and missing values
-        mp_str = m.get("mp", "0'")
+        mp_str = m.get("mp")
         try:
-            minutes_played = int(mp_str.replace("'", "")) if mp_str else 0
-        except ValueError:
-            minutes_played = 0
+            minutes_played = int(str(mp_str).replace("'", "")) if mp_str is not None and str(mp_str).strip() else None
+            if minutes_played is not None and minutes_played < 0:
+                minutes_played = None
+        except (ValueError, TypeError):
+            minutes_played = None
 
         # Points
         points = m.get("p", None)
 
         # Points per Minute
-        ppm = points / minutes_played if points is not None and minutes_played > 0 else None
+        ppm = points / minutes_played if points is not None and minutes_played is not None and minutes_played > 0 else None
 
         # Determine match result for player's team
         t1 = m.get("t1")

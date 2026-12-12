@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import numpy as np
 from features.predictions.availability import get_current_availability
+from features.predictions.recent_points import recent_point_averages, RECENT_AVERAGES, RECENT_COLUMNS
 
 def live_data_predictions(today_df, model, features):
     """Make live data predictions for today_df using the trained model"""
@@ -60,7 +61,7 @@ def estimate_start_11_from_minutes(player_df, last_games=5):
 
 
 
-def calculate_kickbase_points(player_df, season_start="2026-08-01", last_games=5):
+def calculate_kickbase_points(player_df, season_start="2026-08-01", last_games=5, schedule=None):
     """Summarize actual completed-match Kickbase points from cached performance data.
 
     Performance points (p) are merged onto multiple daily market-value rows.
@@ -68,7 +69,9 @@ def calculate_kickbase_points(player_df, season_start="2026-08-01", last_games=5
     The figures cover only matches available in our cached performance history,
     not an independently verified official Kickbase season total.
     """
+    recent_verified = recent_point_averages(player_df, schedule, season_start, last_games)
     games = player_df[["player_id", "md", "p", "mp"]].copy()
+    games["player_id"] = games["player_id"].astype(str)
     games["md"] = pd.to_datetime(games["md"], errors="coerce")
     games["p"] = pd.to_numeric(games["p"], errors="coerce")
     games["mp"] = pd.to_numeric(games["mp"], errors="coerce")
@@ -85,11 +88,12 @@ def calculate_kickbase_points(player_df, season_start="2026-08-01", last_games=5
         .drop_duplicates(subset=["player_id", "md"], keep="last")
     )
     if games.empty:
-        return pd.DataFrame(columns=[
+        empty = pd.DataFrame(columns=[
             "player_id", "season_points_cached", "season_games_recorded",
             "season_avg_points", "last5_points", "last5_avg_points",
             "last5_games_recorded"
         ])
+        return recent_verified.merge(empty, on="player_id", how="left")
 
     seasonal = games.groupby("player_id")["p"].agg(
         season_points_cached="sum",
@@ -112,7 +116,7 @@ def calculate_kickbase_points(player_df, season_start="2026-08-01", last_games=5
     result = seasonal.merge(recent, on="player_id", how="left")
     for column in ("season_avg_points", "last5_avg_points"):
         result[column] = result[column].round(1)
-    return result
+    return result.merge(recent_verified, on="player_id", how="outer")
 
 
 def join_current_squad(token, league_id, today_df_results, start_estimates=None, point_stats=None):
@@ -124,7 +128,7 @@ def join_current_squad(token, league_id, today_df_results, start_estimates=None,
         "mv_change_yesterday", "predicted_mv_target", "s_11_prob",
         "start_11_est_pct", "observed_games",
         "season_points_cached", "season_games_recorded", "season_avg_points",
-        "last5_points", "last5_avg_points", "last5_games_recorded",
+        "last5_points", "last5_avg_points", "last5_games_recorded", *RECENT_COLUMNS,
         "availability_status", "availability_note", "availability_code",
     ]
     players = get_players_in_squad(token, league_id)["it"]
@@ -166,11 +170,11 @@ def join_current_squad(token, league_id, today_df_results, start_estimates=None,
         squad["observed_games"] = np.nan
 
     point_columns = ["season_points_cached", "season_games_recorded", "season_avg_points",
-                     "last5_points", "last5_avg_points", "last5_games_recorded"]
+                     "last5_points", "last5_avg_points", "last5_games_recorded", *RECENT_COLUMNS]
     if point_stats is not None:
         points = point_stats.copy()
         points["player_id"] = points["player_id"].astype(str)
-        squad = squad.merge(points[["player_id"] + point_columns].drop_duplicates("player_id"),
+        squad = squad.merge(points.reindex(columns=["player_id"] + point_columns).drop_duplicates("player_id"),
                             on="player_id", how="left", validate="many_to_one")
     else:
         for column in point_columns:
@@ -204,7 +208,7 @@ def join_current_squad(token, league_id, today_df_results, start_estimates=None,
 
 
 # TODO Add fail-safe check before player expires if the prob (starting 11) is still high, so no injuries or anything. if it dropped. dont bid / reccommend
-def join_current_market(token, league_id, today_df_results, start_estimates=None):
+def join_current_market(token, league_id, today_df_results, start_estimates=None, point_stats=None):
     """Join the live predictions with the current market data to get bid recommendations"""
 
     players_on_market = get_league_players_on_market(token, league_id)
@@ -260,10 +264,18 @@ def join_current_market(token, league_id, today_df_results, start_estimates=None
         on="player_id", how="left"
     )
 
+    if point_stats is not None:
+        pts = point_stats.reindex(columns=["player_id"] + RECENT_COLUMNS).copy()
+        pts["player_id"] = pts["player_id"].astype(str)
+        bid_df = bid_df.merge(pts.drop_duplicates("player_id"), on="player_id", how="left")
+    else:
+        for column in RECENT_COLUMNS:
+            bid_df[column] = np.nan
+
     # Keep official and heuristic estimates separate.
     bid_df = bid_df[["last_name", "team_name", "mv", "mv_change_yesterday",
                      "predicted_mv_target", "s_11_prob", "start_11_est_pct",
-                     "observed_games", "hours_to_exp", "expiring_today",
+                     "observed_games", *RECENT_COLUMNS, "hours_to_exp", "expiring_today",
                      "availability_status", "availability_note",
                      "availability_code"]]
 
@@ -282,7 +294,7 @@ def full_market_inventory(token, league_id, predictions_df, start_estimates=None
     offers = get_league_players_on_market(token, league_id)
     columns = [
         "player_id", "last_name", "team_name", "position", "mv",
-        "listing_price", "predicted_mv_target", "last5_avg_points", "last5_games_recorded",
+        "listing_price", "predicted_mv_target", "last5_avg_points", "last5_games_recorded", *RECENT_COLUMNS,
         "start_11_est_pct", "hours_to_exp", "offer_type",
         "availability_status", "availability_note",
     ]
@@ -309,12 +321,14 @@ def full_market_inventory(token, league_id, predictions_df, start_estimates=None
         points = point_stats.copy()
         points["player_id"] = points["player_id"].astype(str)
         inventory = inventory.merge(
-            points[["player_id", "last5_avg_points", "last5_games_recorded"]]
+            points.reindex(columns=["player_id", "last5_avg_points", "last5_games_recorded"] + RECENT_COLUMNS)
             .drop_duplicates("player_id"), on="player_id", how="left"
         )
     else:
         inventory["last5_avg_points"] = np.nan
         inventory["last5_games_recorded"] = np.nan
+        for column in RECENT_COLUMNS:
+            inventory[column] = np.nan
 
     # Not every offered player has recent model data. Fetch missing metadata
     # individually, without changing any roster or transfer state.

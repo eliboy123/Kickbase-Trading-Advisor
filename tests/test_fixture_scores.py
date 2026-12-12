@@ -117,7 +117,7 @@ class FixtureTests(unittest.TestCase):
         import pandas as pd
         summary=pd.DataFrame([{"player_id":"1","player":"A","team":"T","position":3,
             "fixture_standard":60,"fixture_min":50,"fixture_mean":60,"fixture_max":70,"full_criteria":True}])
-        points=pd.DataFrame([{"player_id":"1","last5_avg_points":150,"season_avg_points":150}])
+        points=pd.DataFrame([{"player_id":"1","last5_avg_points":999,"last5_weighted_avg":150,"season_avg_points":150}])
         starts=pd.DataFrame([{"player_id":"1","start_11_est_pct":100}])
         predictions=pd.DataFrame([{"player_id":"1","predicted_mv_target":300000}])
         scores=f.player_scores(summary,pd.DataFrame(),pd.DataFrame(),pd.DataFrame(),points,starts,predictions,{"1":10000000})

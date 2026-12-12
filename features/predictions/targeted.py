@@ -47,7 +47,7 @@ def refresh_relevant(token, ids, old, force=False):
         markers = {}
         for day in games["it"]:
             for match in day["it"]:
-                if match.get("st") != 2 or not match.get("dt"):
+                if str(match.get("st")) != "2" or not match.get("dt"):
                     continue
                 played = datetime.fromisoformat(match["dt"].replace("Z","+00:00"))
                 if not played.tzinfo or played > now:
@@ -78,11 +78,10 @@ def refresh_relevant(token, ids, old, force=False):
         last_match, last_market = meta.get(pid, (None, None))
         match = markers.get(str(detail.get("tid"))) if markers is not None else None
         match_marker = match.isoformat() if match is not None else ("none" if markers is not None else None)
-        # Bootstrap once from the previous complete refresh if its market history
-        # dates are newer than the last elapsed matchday and performance exists.
-        if pid not in meta and old_date is not None and match_marker not in (None,"none"):
-            if old_date > datetime.fromisoformat(match_marker).astimezone(ZoneInfo("Europe/Berlin")).date() and previous["p"].notna().any():
-                last_match = match_marker
+        # Refresh performance once after the minutes-parser migration; previous
+        # caches could turn unknown minutes into confirmed zero-minute rows.
+        if match_marker not in (None, "none"):
+            match_marker = "points-v2:" + match_marker
         # If today's published history already matches live MV, no history request.
         # 500k players may have sparse history, so a prior same-day check is enough.
         history_needed = force or prev_mv.empty or old_mv != live_mv or (

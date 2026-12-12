@@ -10,9 +10,19 @@ from features.predictions.data_handler import (
     load_player_data_from_db,
 )
 from features.budgets import calc_manager_budgets
-from IPython.display import display
+from IPython.display import display as _display
+from features.predictions.recent_points import RECENT_AVERAGES, RECENT_COLUMNS
 from dotenv import load_dotenv
 import os, pandas as pd
+
+def display(frame):
+    # Keep exact decimals visible while leaving numeric model data untouched.
+    if isinstance(frame, pd.DataFrame):
+        frame = frame.copy()
+        for col in RECENT_AVERAGES:
+            if col in frame:
+                frame[col] = frame[col].map(lambda v: f'{v:.2f}' if pd.notna(v) else 'NaN')
+    _display(frame)
 
 # Load environment variables from .env file
 load_dotenv()
@@ -137,7 +147,14 @@ if len(live_predictions_df) < len(ids):
 
 # Recent playing-time heuristic, not the official starting-XI probability.
 start_estimates = estimate_start_11_from_minutes(player_df)
-point_stats = calculate_kickbase_points(player_df)
+try:
+    point_schedule = get_json_with_token(f"{BASE_URL}/competitions/{competition_ids[0]}/matchdays", token)
+except Exception as exc:
+    point_schedule = None
+    print(f"Recent points: verified fixture schedule unavailable ({type(exc).__name__})")
+point_stats = calculate_kickbase_points(player_df, schedule=point_schedule)
+print("Recent points: 40% last five appearances + 60% last five completed team fixtures; unknown data remains NaN.")
+print("last5_avg_points is the legacy recorded-points average, retained for archive compatibility.")
 
 print("\nStart XI estimate: share of last completed matches with 60+ minutes (proxy only).")
 
@@ -152,7 +169,7 @@ display(full_market_df)
 print("Missing model forecasts are shown as NaN, not silently removed.")
 
 # Join with current available players on the market
-market_recommendations_df = join_current_market(token, league_id, live_predictions_df, start_estimates)
+market_recommendations_df = join_current_market(token, league_id, live_predictions_df, start_estimates, point_stats)
 print("\n=== Market Recommendations ===")
 display(market_recommendations_df)
 
@@ -301,6 +318,7 @@ try:
             "position": owned["position"],
             "mv": owned["mv"],
             "last5_avg_points": owned["last5_avg_points"],
+            **{col: owned.get(col) for col in RECENT_COLUMNS},
             "start_11_est_pct": owned["start_11_est_pct"],
             "predicted_mv_target": owned["predicted_mv_target"],
             "availability_status": owned["availability_status"],
@@ -309,7 +327,7 @@ try:
         raise ValueError("Invalid or ambiguous lineup slots; not inferring starters.")
     selected_ids = {p["player_id"] for p in selected}
     columns = ["slot", "player_id", "last_name", "team_name", "position", "mv",
-               "last5_avg_points", "start_11_est_pct", "predicted_mv_target", "availability_status"]
+               "last5_avg_points", *RECENT_COLUMNS, "start_11_est_pct", "predicted_mv_target", "availability_status"]
     actual_df = pd.DataFrame(selected, columns=columns).sort_values("slot")
     print(f"Confirmed selected players: {len(actual_df)}/11")
     print(f"Unfilled slots: {11 - len(actual_df)}")
@@ -321,10 +339,12 @@ try:
     display(actual_df)
     print("Sum of available last-5 averages (historical comparison only): " +
           str(actual_df["last5_avg_points"].sum(min_count=1)))
+    known_weighted = actual_df["last5_weighted_avg"].notna().sum()
+    print(f"Weighted historical lineup sum ({known_weighted}/{len(actual_df)} known): " + str(actual_df["last5_weighted_avg"].sum(min_count=1)))
     print("\n=== MY BENCH / NOT SELECTED ===")
     display(squad_recommendations_df.loc[
         ~squad_recommendations_df["player_id"].astype(str).isin(selected_ids),
-        ["player_id", "last_name", "team_name", "position", "mv", "last5_avg_points",
+        ["player_id", "last_name", "team_name", "position", "mv", "last5_avg_points", *RECENT_COLUMNS,
          "start_11_est_pct", "predicted_mv_target", "availability_status"]
     ])
     print("Actual fantasy selection from /lineup; not a prediction of real-life starting XIs.")
@@ -372,13 +392,13 @@ print("Unknown means unavailable or unrecognized status. Always verify near kick
 
 # Ranking of weakest recent point scorers in the current squad.
 # No transfers are triggered by this report.
-print("\\n=== Squad: Lowest Kickbase Points (Last 5 Recorded Matches) ===")
+print("\\n=== Squad: Lowest Kickbase Points (Weighted Recent Average) ===")
 low_points_df = squad_recommendations_df.sort_values(
-    ["last5_avg_points", "season_avg_points"], ascending=[True, True],
+    ["last5_weighted_avg", "season_avg_points"], ascending=[True, True],
     na_position="last"
 )
 display(low_points_df[[
-    "last_name", "team_name", "last5_avg_points", "last5_points",
+    "last_name", "team_name", *RECENT_COLUMNS, "last5_avg_points", "last5_points",
     "last5_games_recorded", "season_avg_points", "season_points_cached",
     "season_games_recorded", "start_11_est_pct"
 ]])
@@ -437,7 +457,7 @@ try:
     print(fixture_summary.to_string(index=False,float_format=lambda x:f"{x:.2f}"))
     print("Complete fixture coverage:",int(fixture_summary["full_criteria"].sum()),"/",len(ids))
     print("\n=== GENERAL PLAYER SCORE ===")
-    print("Weights: recent points, 60min appearance proxy, fixture score, relative daily MV trend, recent points per million, season average:",PLAYER_WEIGHTS)
+    print("Weights: weighted recent points, 60min appearance proxy, fixture score, relative daily MV trend, weighted recent points per million, season average:",PLAYER_WEIGHTS)
     print("Scales: 150 points/game=100; 10 points/game per million EUR=100; daily MV change -3% to +3% maps 0 to 100. Own availability listed separately.")
     combined_scores = player_scores(fixture_summary, squad_recommendations_df, full_market_df,
         opponent_df, point_stats, start_estimates, live_predictions_df, live_values)

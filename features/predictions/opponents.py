@@ -126,6 +126,8 @@ def fetch_opponent_rosters(token, league_id):
     return rows, pd.DataFrame(coverage)
 
 
+from features.predictions.recent_points import RECENT_COLUMNS
+
 def opponent_inventory(token, league_id, predictions, start_estimates, point_stats, detailed_status=False, snapshot=None):
     rows, coverage = snapshot if snapshot is not None else fetch_opponent_rosters(token, league_id)
     if not rows:
@@ -135,9 +137,9 @@ def opponent_inventory(token, league_id, predictions, start_estimates, point_sta
         (predictions, ["last_name", "team_name", "position", "mv", "date",
                        "mv_change_1d", "predicted_mv_target"]),
         (start_estimates, ["start_11_est_pct", "observed_games"]),
-        (point_stats, ["season_avg_points", "last5_avg_points", "last5_games_recorded"]),
+        (point_stats, ["season_avg_points", "last5_avg_points", "last5_games_recorded", *RECENT_COLUMNS]),
     ):
-        f = frame[["player_id"] + cols].copy()
+        f = frame.reindex(columns=["player_id"] + cols).copy()
         f["player_id"] = f["player_id"].astype(str)
         if "date" in f:
             f = f.sort_values("date")
@@ -175,7 +177,7 @@ def opponent_summary(roster, budgets):
     rows = []
     for manager, group in roster.groupby("manager"):
         pos = pd.to_numeric(group["position"], errors="coerce")
-        points = pd.to_numeric(group["last5_avg_points"], errors="coerce")
+        points = pd.to_numeric(group["last5_weighted_avg"], errors="coerce")
         minutes = pd.to_numeric(group["start_11_est_pct"], errors="coerce")
         known = group["availability_status"].ne("Unbekannt") & ~group["availability_status"].str.contains("Unbekannter", na=False)
         unavailable = known & group["availability_status"].ne("Kein Ausfall gemeldet")
@@ -199,7 +201,7 @@ def opponent_summary(roster, budgets):
                          forecast_coverage=int(group["predicted_mv_target"].notna().sum()),
                          status_unknown=int((~known).sum()),
                          status_flagged=int(unavailable.sum()),
-                         avg_last5=points.mean(), strength_proxy_100=score,
+                         avg_last5_weighted=points.mean(), strength_proxy_100=score,
                          depth_need=" / ".join(needs) if pos.notna().all() else "Unknown: positions missing",
                          available_budget_est=budget.iloc[0] if not budget.empty else None))
     return pd.DataFrame(rows)

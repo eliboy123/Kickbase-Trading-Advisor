@@ -438,7 +438,7 @@ def player_scores(summary, own, market, opponents, points, starts, predictions, 
         pid=str(row["player_id"])
         roster=own_map.get(pid) or opp_map.get(pid) or market_map.get(pid) or {}
         pt=points_map.get(pid,{})
-        last5=num(pt.get("last5_avg_points"))
+        last5=num(pt.get("last5_weighted_avg"))
         season=num(pt.get("season_avg_points"))
         start=num(start_map.get(pid,{}).get("start_11_est_pct"))
         mv=num(live_values.get(pid))
@@ -464,7 +464,9 @@ def player_scores(summary, own, market, opponents, points, starts, predictions, 
             own_squad=pid in own_map,on_market=pid in market_map,
             opponent_manager=opp_map.get(pid,{}).get("manager"),
             availability_status=roster.get("availability_status","Unbekannt"),
-            live_mv=mv,last5_avg=last5,season_avg=season,start_60min_pct=start,daily_mv_pct=daily_pct,
+            live_mv=mv,last5_appearances_avg=num(pt.get("last5_appearances_avg")),
+            last5_matchdays_avg=num(pt.get("last5_matchdays_avg")),last5_weighted_avg=last5,
+            season_avg=season,start_60min_pct=start,daily_mv_pct=daily_pct,
             last5_points_per_million=ppm,
             points_score=inputs[0],start_score=inputs[1],fixture_score=inputs[2],
             mv_score=inputs[3],value_score=inputs[4],season_score=inputs[5],
