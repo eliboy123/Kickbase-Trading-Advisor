@@ -1,4 +1,4 @@
-"""Optional, private LigaInsider observations; no scraping or account access.
+"""Optional, private LigaInsider JSON observations; no account access.
 
 Input is a locally supplied JSON file from an authorized data source.
 Never infer fitness from absence of a player in the source.
@@ -76,7 +76,7 @@ def load_observations(day, now):
                     continue
                 pid = str(int(item["player_id"]))
                 status = item["status"]
-                if status not in ("starter", "bench", "out", "doubtful", "unknown"):
+                if status not in ("starter", "bench", "alternative", "out", "doubtful", "unknown"):
                     continue
                 if pid in records and stamp == records[pid][0] and (status != records[pid][1]["status"] or str(item["team"]) != records[pid][1]["team"]):
                     conflicts.add((pid, stamp))
@@ -99,6 +99,8 @@ def apply_observation(availability, rotation, observation):
         return 0.0, rotation
     if status == "doubtful":
         return min(availability, .8), rotation
+    if status == "alternative":
+        return availability, min(rotation, .90)
     if status == "bench":
         return availability, min(rotation, .65)
     if status == "starter" and availability == 1.0:
