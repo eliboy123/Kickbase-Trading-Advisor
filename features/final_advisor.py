@@ -269,6 +269,33 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
                      baseline_expected=round(baseline_expected,2),ligainsider_delta=round(expected-baseline_expected,2))
             all_rows.append(row)
             conn.execute("INSERT OR IGNORE INTO final_player_forecasts VALUES (?,?,?,?,?,?,?,?,?)",(*key,day,stamp,pid,int(pid in selected),row["expected"],json.dumps(row,allow_nan=False)))
+    # Other managers: read-only context for P2P candidates; never mix into own XI.
+    if observations:
+        print("\n=== LIGAINSIDER OPPONENT CONTEXT ===")
+        try:
+            managers=get(f"/leagues/{key[0]}/ranking").get("us",[])
+            for manager in managers:
+                mid=ident(manager.get("i"))
+                if not mid or mid==key[2]:
+                    continue
+                try:
+                    roster=get(f"/leagues/{key[0]}/managers/{mid}/squad").get("it")
+                    if not isinstance(roster,list):
+                        raise ValueError("unrecognized roster")
+                    for player in roster:
+                        pid=ident(player.get("i"))
+                        observation=observations.get(pid)
+                        if not observation:
+                            continue
+                        team=names.get(ident(player.get("tid")),player.get("tn"))
+                        if not team or canonical(team)!=canonical(observation["team"]):
+                            continue
+                        print(json.dumps(dict(manager=manager.get("n"),player_id=pid,
+                            name=player.get("ln"),ligainsider=observation),ensure_ascii=False))
+                except Exception as exc:
+                    print(f"LigaInsider opponent context unavailable ({type(exc).__name__})")
+        except Exception as exc:
+            print(f"LigaInsider opponent roster lookup unavailable ({type(exc).__name__})")
     own=[r for r in all_rows if r["group"]=="squad"]
     market=[r for r in all_rows if r["group"]=="market"]
     budget=None
