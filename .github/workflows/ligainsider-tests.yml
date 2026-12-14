@@ -24,3 +24,38 @@ jobs:
       - run: pip install requests beautifulsoup4
       - run: python -m compileall -q features daily_predictions.py
       - run: python -m unittest discover -s tests -p test_ligainsider.py -v
+
+  live-smoke:
+    if: github.event_name == 'push' && contains(github.event.head_commit.message, 'Run live LigaInsider smoke')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests beautifulsoup4
+      - name: Check one public fixture, respecting robots.txt
+        run: |
+          python - <<'PY'
+          from datetime import datetime, timezone
+          from features.ligainsider_html import BASE, AGENT, permitted, fetch, parse_lineup
+          url=BASE+"/rb-leipzig/1311/"
+          robots=permitted()
+          if not robots.can_fetch(AGENT,url):
+              raise SystemExit("Source disallows automated access; no page requested.")
+          import time
+          time.sleep(max(1,robots.crawl_delay(AGENT) or 0))
+          html=fetch(url)
+          now=datetime.now(timezone.utc)
+          kickoff=datetime(2026,12,19,17,30,tzinfo=timezone.utc)
+          rows=parse_lineup(html,"Leipzig","Dortmund",kickoff,now)
+          if not rows:
+              from bs4 import BeautifulSoup
+              soup=BeautifulSoup(html,"html.parser")
+              print("Diagnostic: heading count",len(soup.find_all("h1")))
+              print("Position row count",len(soup.select("div[class*='player_position_row']")))
+              print("Position column count",len(soup.select("div[class*='player_position_column']")))
+              raise SystemExit("No verifiable lineup for the specified fixture.")
+          print("Verified forecast rows:",len(rows))
+          print("Contested candidates:",sum(r["status"]=="alternative" for r in rows))
+          PY
