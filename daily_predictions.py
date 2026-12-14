@@ -298,7 +298,7 @@ except Exception as exc:
 try:
     from features.matchday_tracker import run_matchday_tracker
     run_matchday_tracker(token, league_id, competition_ids[0],
-                         squad_recommendations_df, locals().get("actual_df"))
+                         squad_recommendations_df, locals().get("actual_df"), market_df=full_market_df)
 except Exception as exc:
     print(f"Matchday tracker unavailable ({type(exc).__name__}); existing report continues.")
 
