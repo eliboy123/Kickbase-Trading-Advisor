@@ -6,7 +6,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from features.ligainsider import load_observations, apply_observation, refresh_feed
-from features.ligainsider_html import parse_lineup, match_players
+from features.ligainsider_html import parse_lineup, match_players, collect_html, schedule_fixtures, roster_names, BERLIN
 
 class LigaInsiderTests(unittest.TestCase):
     def test_factors(self):
@@ -87,6 +87,42 @@ class HTMLTests(unittest.TestCase):
         roster=[{"i":123,"fn":"Player","ln":"0"},{"i":124,"fn":"Player","ln":"1"}]
         self.assertEqual(set(match_players(rows,roster)),{"123","124"})
         self.assertEqual(set(match_players(rows,roster+[{"i":125,"fn":"Player","ln":"0"}])),{"124"})
+
+class CollectorTests(unittest.TestCase):
+    def setUp(self):
+        self.now=datetime.now(timezone.utc).replace(second=0,microsecond=0)
+        self.kickoff=self.now+timedelta(days=2)
+        self.raw=dict(day="14",dt=self.kickoff.isoformat(),t1={"i":7},t2=8,st=0)
+        self.schedule={"it":[{"it":[self.raw,dict(self.raw)]}]}
+    def test_schedule_normalization(self):
+        rows=schedule_fixtures(self.schedule,14,self.now)
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]["home"],rows[0]["away"]),("7","8"))
+        self.assertEqual(schedule_fixtures({"it":[{"it":[dict(self.raw,st=2)]}]},14,self.now),[])
+    def test_complete_pipeline_with_ids_only_roster(self):
+        # Representative HTML and raw Kickbase responses, not a live site.
+        date=self.kickoff.astimezone(BERLIN).strftime("%d.%m.%Y | %H:%M")
+        updated=self.now.astimezone(BERLIN).strftime("%d.%m.%Y %H:%M")
+        cells="".join(f'<div class="player_position_column"><a href="/player-{i}_{i+100}/">Player {i}</a></div>' for i in range(11))
+        html=(f'<h1>Voraussichtliche Aufstellung</h1><h2>RB Leipzig</h2>'
+              f'<div>{date} gegen Borussia Dortmund</div>'
+              f'<div class="player_position_row">{cells}</div>'
+              f'<div>Letzte Aktualisierung: {updated}</div><h2>KADER</h2>')
+        def get(path):
+            if path.endswith("/matchdays"):
+                return self.schedule
+            if path.endswith("/teams/7/teamprofile"):
+                return {"it":[{"i":123}]}
+            raise AssertionError(path)
+        # One club is deliberately unmatched to prove partial coverage.
+        with patch.dict(os.environ,{"LIGAINSIDER_HTML":"1"}), \
+             patch("features.ligainsider_html.permitted"), \
+             patch("features.ligainsider_html.cached_html",return_value=(html,self.now)), \
+             patch("features.ligainsider_html.load_cached_names",return_value={("7","123"):{"fn":"Player","ln":"0"}}):
+            rows=collect_html(14,self.now,[],{7:"Leipzig",8:"Dortmund"},get,1)
+        self.assertEqual(set(rows),{"123"})
+        self.assertEqual(rows["123"]["status"],"starter")
+        self.assertEqual(rows["123"]["matchday"],14)
 
 if __name__=="__main__":
     unittest.main()
