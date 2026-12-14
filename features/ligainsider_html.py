@@ -66,6 +66,9 @@ def parse_lineup(html, team, opponent, kickoff, now):
             else:
                 suffix.append(node)
     header=clean(" ".join(prefix))
+    team_heading=heading.find_next(["h1","h2","h3"])
+    if team_heading is not None and canonical(team_heading.get_text(" ",strip=True))!=canonical(team):
+        return []
     m=re.search(DATE+r"\s+gegen\s+(.+)",header,re.I)
     if not m or stamp(*m.groups()[:2])!=kickoff.astimezone(timezone.utc):
         return []
@@ -201,6 +204,8 @@ def collect_html(day, now, matches, names, get, competition_id):
         url=BASE+"/"+path+"/"
         try:
             html,retrieved=cached_html(url,robots)
+            if retrieved>=fixture["date"] or datetime.now(timezone.utc)>=fixture["date"]:
+                continue
             rows=parse_lineup(html,team,opp,fixture["date"],max(now,retrieved))
             if not rows:
                 print(f"LigaInsider {team}: no verified current XI")
