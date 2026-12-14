@@ -1,0 +1,24 @@
+name: LigaInsider adapter tests
+on:
+  push:
+    branches: [feature/ligainsider-context]
+  pull_request:
+    paths:
+      - 'features/ligainsider.py'
+      - 'features/final_advisor.py'
+      - 'tests/test_ligainsider.py'
+      - 'daily_predictions.py'
+      - '.github/workflows/ligainsider-tests.yml'
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - run: python -m compileall -q features daily_predictions.py
+      - run: python -m unittest discover -s tests -p test_ligainsider.py -v
