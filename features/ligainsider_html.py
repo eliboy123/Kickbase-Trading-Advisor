@@ -40,15 +40,19 @@ def clean(text):
 def stamp(date, clock):
     return datetime.strptime(date+" "+clock,"%d.%m.%Y %H:%M").replace(tzinfo=BERLIN).astimezone(timezone.utc)
 
-def parse_lineup(html, team, opponent, kickoff, now):
+def parse_lineup(html, team, opponent, kickoff, now, diagnostics=None, retrieved=None):
     """Only accept one explicit forecast, matching fixture and 11 position columns.
     A multi-player slot is contested, never several certain starters.
     Absence from the formation is not evidence of injury or bench status.
     """
+    def reject(reason):
+        if diagnostics is not None:
+            diagnostics.append(reason)
+        return []
     soup=BeautifulSoup(html,"html.parser")
     headings=[h for h in soup.find_all(["h1","h2","h3"]) if normalize(h.get_text(" ",strip=True))=="voraussichtlicheaufstellung"]
     if len(headings)!=1:
-        return []
+        return reject(f"forecast headings={len(headings)}")
     heading=headings[0]
     rows=[]
     prefix=[]
@@ -70,28 +74,37 @@ def parse_lineup(html, team, opponent, kickoff, now):
     header=clean(" ".join(prefix))
     team_heading=heading.find_next(["h1","h2","h3"])
     if team_heading is not None and canonical(team_heading.get_text(" ",strip=True))!=canonical(team):
-        return []
+        return reject("team heading mismatch")
     m=re.search(DATE+r"\s+gegen\s+(.+)",header,re.I)
-    if not m or stamp(*m.groups()[:2])!=kickoff.astimezone(timezone.utc):
-        return []
+    if m:
+        actual=stamp(*m.groups()[:2])
+        opponent_text=m.group(3).strip()
+    else:
+        relative=re.search(r"\b(Heute|Morgen)\s*\|?\s*(\d{2}:\d{2})\s+gegen\s+(.+)",header,re.I)
+        if not relative or retrieved is None:
+            return reject("missing explicit fixture date")
+        local_date=retrieved.astimezone(BERLIN).date()+timedelta(days=int(relative.group(1).lower()=="morgen"))
+        actual=stamp(local_date.strftime("%d.%m.%Y"),relative.group(2))
+        opponent_text=relative.group(3).strip()
+    if actual!=kickoff.astimezone(timezone.utc):
+        return reject("kickoff mismatch")
     # The opponent is normally the final text in the fixture header.
     # Require exact normalized team name, allowing the explicit aliases.
-    opponent_text=m.group(3).strip()
     if not any(canonical(" ".join(opponent_text.split()[:i]))==canonical(opponent)
                for i in range(1,min(9,len(opponent_text.split())+1))):
-        return []
+        return reject("opponent mismatch")
     update=UPDATE.search(clean(" ".join(suffix)))
     if not update:
-        return []
+        return reject("missing editorial timestamp")
     editorial=stamp(*update.groups())
     if not timedelta(0)<=now-editorial<=timedelta(days=3):
-        return []
+        return reject("editorial timestamp stale or future")
     columns=[]
     for row in rows:
         columns.extend(row.select("div[class*='player_position_column']"))
     columns=[c for c in columns if not any(p in columns for p in c.parents)]
     if len(columns)!=11:
-        return []
+        return reject(f"position groups={len(columns)}")
     result=[]
     seen=set()
     for col in columns:
@@ -111,10 +124,10 @@ def parse_lineup(html, team, opponent, kickoff, now):
             if li_id not in players or label:
                 players[li_id]=(slug,label)
         if not players or len(players)>4:
-            return []
+            return reject("invalid position candidate count")
         for li_id,(slug,label) in players.items():
             if li_id in seen:
-                return []
+                return reject("duplicate player across positions")
             seen.add(li_id)
             result.append(dict(li_id=li_id,slug=slug,label=label,
                                status="starter" if len(players)==1 else "alternative",
@@ -297,14 +310,32 @@ def collect_html(day, now, matches, names, get, competition_id):
             reasons["unmapped opponent"]+=1
             print(f"LigaInsider {team}: missing opponent name")
             continue
-        url=BASE+"/"+path+"/"
+        # The season-specific page can be more current than the club root.
+        local=fixture["date"].astimezone(BERLIN)
+        season=local.year if local.month>=7 else local.year-1
+        urls=(BASE+"/bundesliga/team/"+path+f"/saison-{season}-{season+1}/", BASE+"/"+path+"/")
         try:
-            html,retrieved=cached_html(url,robots)
-            if retrieved>=fixture["date"] or datetime.now(timezone.utc)>=fixture["date"]:
-                reasons["post kickoff"]+=1
-                print(f"LigaInsider {team}: rejected post-kickoff retrieval ({retrieved.isoformat()})")
-                continue
-            rows=parse_lineup(html,team,opp,fixture["date"],max(now,retrieved))
+            rows=[]
+            for url in urls:
+                if not robots.can_fetch(AGENT,url):
+                    print(f"LigaInsider {team}: robots disallows candidate URL")
+                    continue
+                try:
+                    html,retrieved=cached_html(url,robots)
+                except ValueError as exc:
+                    if str(exc) in ("HTTP 404","HTTP 301","HTTP 302"):
+                        print(f"LigaInsider {team}: candidate URL unavailable ({exc})")
+                        continue
+                    raise
+                if retrieved>=fixture["date"] or datetime.now(timezone.utc)>=fixture["date"]:
+                    reasons["post kickoff"]+=1
+                    print(f"LigaInsider {team}: rejected post-kickoff retrieval ({retrieved.isoformat()})")
+                    break
+                diagnostics=[]
+                rows=parse_lineup(html,team,opp,fixture["date"],max(now,retrieved),diagnostics,retrieved)
+                if rows:
+                    break
+                print(f"LigaInsider {team}: candidate rejected: {', '.join(diagnostics)}")
             if not rows:
                 reasons["unverified HTML"]+=1
                 print(f"LigaInsider {team}: no verified current XI vs {opp} at {fixture['date'].isoformat()}")
