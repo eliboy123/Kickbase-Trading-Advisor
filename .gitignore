@@ -1,3 +1,5 @@
 .env
 __pycache__
 .venv
+/data/ligainsider-feed.json
+/.ligainsider_cache/
