@@ -3,6 +3,8 @@ import json
 import os
 import re
 import tempfile
+import sqlite3
+from collections import Counter
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -120,19 +122,74 @@ def parse_lineup(html, team, opponent, kickoff, now):
                                editorial_at=editorial.isoformat()))
     return result
 
+def id_text(value):
+    if isinstance(value,dict):
+        value=value.get("i")
+    if value is None or isinstance(value,bool):
+        return ""
+    text=str(value).strip()
+    if re.fullmatch(r"\d+(?:\.0+)?",text):
+        return str(int(text.split(".")[0]))
+    return text
+
+def name_forms(value):
+    text=str(value or "")
+    return {normalize(text),normalize(text.lower().replace("ä","ae").replace("ö","oe").replace("ü","ue"))}-{""}
+
+def roster_names(competition_id, tid, get, cached_names):
+    """Use current club membership, enriching IDs from the local names cache."""
+    payload=get(f"/competitions/{competition_id}/teams/{tid}/teamprofile")
+    raw=payload.get("it")
+    if not isinstance(raw,list):
+        raise ValueError(f"unrecognized teamprofile schema: keys={sorted(payload)}")
+    rows=[]
+    for p in raw:
+        if not isinstance(p,dict):
+            continue
+        pid=id_text(p.get("i") or p.get("pi"))
+        if not pid.isdigit():
+            continue
+        local=cached_names.get((id_text(tid),pid),{})
+        first=p.get("fn") or p.get("firstName") or local.get("fn")
+        last=p.get("ln") or p.get("lastName") or local.get("ln")
+        display=p.get("n") or p.get("pn") or p.get("name")
+        rows.append(dict(i=pid,fn=first,ln=last,display=display))
+    return rows
+
+def load_cached_names(path="player_data_total.db"):
+    """Read only; names are used only with confirmed current club membership."""
+    if not Path(path).is_file():
+        return {}
+    try:
+        with sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True) as db:
+            rows=db.execute("""SELECT DISTINCT player_id,team_id,first_name,last_name
+                FROM player_data_1d WHERE first_name IS NOT NULL OR last_name IS NOT NULL""").fetchall()
+        found={}
+        for pid,tid,first,last in rows:
+            key=(id_text(tid),id_text(pid))
+            value=dict(fn=first,ln=last)
+            if key in found and found[key]!=value:
+                found[key]=None
+            else:
+                found[key]=value
+        return {k:v for k,v in found.items() if v}
+    except (OSError,sqlite3.Error,ValueError) as exc:
+        print(f"LigaInsider: cached names unavailable ({type(exc).__name__})")
+        return {}
+
 def match_players(rows, roster):
     """Exact unique name/slug match within a verified Kickbase club roster."""
     result={}
     for row in rows:
-        keys={normalize(row["slug"]),normalize(row["label"])}-{""}
+        keys=name_forms(row["slug"]) | name_forms(row["label"])
         matches=[]
         for p in roster:
-            last=normalize(p.get("ln"))
-            full=normalize(str(p.get("fn") or "")+" "+str(p.get("ln") or ""))
-            if keys & ({last,full}-{""}):
+            last=name_forms(p.get("ln"))
+            full=name_forms(str(p.get("fn") or "")+" "+str(p.get("ln") or ""))
+            if keys & (last | full | name_forms(p.get("display"))):
                 matches.append(p)
         if len(matches)==1:
-            pid=str(matches[0].get("i") or "")
+            pid=id_text(matches[0].get("i"))
             if pid.isdigit():
                 if pid in result:
                     result[pid]=None
@@ -182,50 +239,94 @@ def cached_html(url, robots):
         pass
     return html,datetime.fromtimestamp(captured,timezone.utc)
 
+def schedule_fixtures(payload, day, now):
+    """Normalize the authoritative Kickbase schedule and deduplicate fixtures."""
+    unique={}
+    for group in payload.get("it",[]):
+        for m in group.get("it",[]):
+            try:
+                if int(m["day"])!=int(day):
+                    continue
+                kickoff=datetime.fromisoformat(str(m["dt"]).replace("Z","+00:00"))
+                if kickoff.tzinfo is None or kickoff<=now or str(m.get("st"))!="0":
+                    continue
+                home,away=id_text(m["t1"]),id_text(m["t2"])
+                if not home or not away or home==away:
+                    continue
+                kickoff=kickoff.astimezone(timezone.utc)
+                unique[(home,away,kickoff)]=dict(day=int(day),date=kickoff,home=home,away=away,finished=False)
+            except (KeyError,ValueError,TypeError):
+                continue
+    return list(unique.values())
+
 def collect_html(day, now, matches, names, get, competition_id):
     if os.getenv("LIGAINSIDER_HTML","0")!="1":
+        print("LigaInsider HTML: disabled")
+        return {}
+    names={id_text(t):name for t,name in names.items()}
+    try:
+        schedule=get(f"/competitions/{competition_id}/matchdays")
+        fixtures=schedule_fixtures(schedule,day,now)
+    except Exception as exc:
+        print(f"LigaInsider: Kickbase schedule unavailable ({type(exc).__name__})")
+        return {}
+    print(f"LigaInsider input: ST {day}, {len(names)} clubs, {len(fixtures)} verified upcoming fixtures, asof={now.isoformat()}")
+    if not fixtures:
+        print("LigaInsider: no verified future Kickbase fixtures; no HTML requested")
         return {}
     try:
         robots=permitted()
     except (ValueError,requests.RequestException,OSError) as exc:
         print(f"LigaInsider HTML unavailable: robots check ({type(exc).__name__})")
         return {}
+    cached_names=load_cached_names()
     result={}
     covered=0
+    reasons=Counter()
     for tid,team in names.items():
         path=TEAM_PATHS.get(canonical(team))
-        fixtures=[m for m in matches if m["day"]==day and tid in (m["home"],m["away"]) and m["date"]>now and not m["finished"]]
-        if not path or len(fixtures)!=1:
+        games=[m for m in fixtures if tid in (m["home"],m["away"])]
+        if not path or len(games)!=1:
+            reason="unmapped club" if not path else f"fixture count={len(games)}"
+            reasons[reason]+=1
+            print(f"LigaInsider {team} [{tid}]: {reason}")
             continue
-        fixture=fixtures[0]
+        fixture=games[0]
         opp=names.get(fixture["away"] if fixture["home"]==tid else fixture["home"])
         if not opp:
+            reasons["unmapped opponent"]+=1
+            print(f"LigaInsider {team}: missing opponent name")
             continue
         url=BASE+"/"+path+"/"
         try:
             html,retrieved=cached_html(url,robots)
             if retrieved>=fixture["date"] or datetime.now(timezone.utc)>=fixture["date"]:
+                reasons["post kickoff"]+=1
+                print(f"LigaInsider {team}: rejected post-kickoff retrieval ({retrieved.isoformat()})")
                 continue
             rows=parse_lineup(html,team,opp,fixture["date"],max(now,retrieved))
             if not rows:
-                print(f"LigaInsider {team}: no verified current XI")
+                reasons["unverified HTML"]+=1
+                print(f"LigaInsider {team}: no verified current XI vs {opp} at {fixture['date'].isoformat()}")
                 continue
-            roster=get(f"/competitions/{competition_id}/teams/{tid}/teamprofile").get("it")
-            if not isinstance(roster,list):
-                continue
+            roster=roster_names(competition_id,tid,get,cached_names)
             matched=match_players(rows,roster)
+            named=sum(bool(p.get("ln") or p.get("display")) for p in roster)
+            print(f"LigaInsider {team}: parsed={len(rows)}, roster={len(roster)}, named={named}, matched={len(matched)}")
             if not matched:
+                reasons["no player matches"]+=1
                 continue
             covered+=1
             for pid,row in matched.items():
-                result[pid]=dict(status=row["status"],team=team,matchday=day,
+                result[pid]=dict(status=row["status"],team=team,matchday=int(day),
                     source_url=url,observed_at=retrieved.isoformat(),
                     editorial_at=row["editorial_at"],competition_count=row["competition_count"],
                     ligainsider_id=row["li_id"])
         except (ValueError,TypeError,KeyError,AttributeError,OSError,requests.RequestException) as exc:
-            print(f"LigaInsider {team}: unavailable ({type(exc).__name__})")
+            reasons[type(exc).__name__]+=1
+            print(f"LigaInsider {team}: unavailable ({type(exc).__name__}: {str(exc)[:180]})")
             if isinstance(exc,ValueError) and str(exc) in ("HTTP 403","HTTP 429"):
                 print("LigaInsider: server denied or rate-limited requests; stopping.")
                 break
-    print(f"LigaInsider HTML: {covered}/{len(names)} teams, {len(result)} matched players")
+    print(f"LigaInsider HTML: {covered}/{len(names)} teams, {len(result)} matched players; skipped={dict(reasons)}")
     return result
