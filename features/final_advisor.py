@@ -250,8 +250,9 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
                 observation=None
             baseline_availability,baseline_rotation=availability,rotation
             availability,rotation=apply_observation(availability,rotation,observation)
-            expected=base*scale+(adjusted-base)*.5
-            expected=0.0 if availability==0 else expected*availability*rotation if expected>=0 else expected
+            unadjusted=base*scale+(adjusted-base)*.5
+            baseline_expected=0.0 if baseline_availability==0 else unadjusted*baseline_availability*baseline_rotation if unadjusted>=0 else unadjusted
+            expected=0.0 if availability==0 else unadjusted*availability*rotation if unadjusted>=0 else unadjusted
             mv=number(p.get("mv"))
             ask=number(p.get("listing_price"))
             growth=number(p.get("predicted_mv_target"))
@@ -264,7 +265,8 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
                      availability=availability,rotation=rotation,workload_known=bool(ow.get("known")),
                      own_rest=number(ow.get("rest_hours")),opponent_rest=number(op.get("rest_hours")),
                      selected=pid in selected,model=chosen,scale=scale,ligainsider=observation,
-                     baseline_availability=baseline_availability,baseline_rotation=baseline_rotation)
+                     baseline_availability=baseline_availability,baseline_rotation=baseline_rotation,
+                     baseline_expected=round(baseline_expected,2),ligainsider_delta=round(expected-baseline_expected,2))
             all_rows.append(row)
             conn.execute("INSERT OR IGNORE INTO final_player_forecasts VALUES (?,?,?,?,?,?,?,?,?)",(*key,day,stamp,pid,int(pid in selected),row["expected"],json.dumps(row,allow_nan=False)))
     own=[r for r in all_rows if r["group"]=="squad"]
@@ -280,7 +282,7 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
     print("\n=== LIGAINSIDER CONTEXT ===")
     for r in all_rows:
         if r["ligainsider"]:
-            print(json.dumps({k:r[k] for k in ("player_id","name","ligainsider","baseline_availability","baseline_rotation","availability","rotation","expected")},ensure_ascii=False))
+            print(json.dumps({k:r[k] for k in ("player_id","name","ligainsider","baseline_availability","baseline_rotation","availability","rotation","baseline_expected","expected","ligainsider_delta")},ensure_ascii=False))
     print("\n=== FINAL SQUAD POINTS ===")
     cols=["name","position","raw","expected","risk","availability","rotation","own_rest","opponent_rest","mv","points_per_million","selected"]
     if own:
