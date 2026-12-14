@@ -10,6 +10,7 @@ from features.individual_points import number, ident, dt, clip, context, past_st
 from features.espn_workload import collect_workload, canonical
 
 from features.ligainsider import load_observations, apply_observation
+from features.ligainsider_html import collect_html
 
 VERSION="final-v2-ligainsider"
 FORMATIONS={(3,4,3),(3,5,2),(4,3,3),(4,4,2),(4,5,1),(5,2,3),(5,3,2),(5,4,1)}
@@ -204,7 +205,12 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
     scale=clip(reference[1]/reference[0],.4,1.5) if reference and reference[0]>0 else 1.0
     # Apply team calibration to the raw component; avoid stacking full
     # unvalidated contextual/participation uplift on top of it.
-    observations=load_observations(day, now)
+    try:
+        observations=collect_html(day, now, matches, names, get, competition_id)
+    except Exception as exc:
+        print(f"LigaInsider HTML unavailable ({type(exc).__name__}); baseline remains available.")
+        observations={}
+    observations.update(load_observations(day, now))
     all_rows=[]
     name_to_team={canonical(n):t for t,n in names.items()}
     # Selected snapshot is authoritative for points and membership; use full roster metadata where available.
