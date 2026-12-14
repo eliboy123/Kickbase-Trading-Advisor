@@ -9,7 +9,9 @@ import pandas as pd
 from features.individual_points import number, ident, dt, clip, context, past_stats
 from features.espn_workload import collect_workload, canonical
 
-VERSION="final-v1"
+from features.ligainsider import load_observations, apply_observation
+
+VERSION="final-v2-ligainsider"
 FORMATIONS={(3,4,3),(3,5,2),(4,3,3),(4,4,2),(4,5,1),(5,2,3),(5,3,2),(5,4,1)}
 
 def status_factor(p):
@@ -202,6 +204,7 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
     scale=clip(reference[1]/reference[0],.4,1.5) if reference and reference[0]>0 else 1.0
     # Apply team calibration to the raw component; avoid stacking full
     # unvalidated contextual/participation uplift on top of it.
+    observations=load_observations(day, now)
     all_rows=[]
     name_to_team={canonical(n):t for t,n in names.items()}
     # Selected snapshot is authoritative for points and membership; use full roster metadata where available.
@@ -242,6 +245,11 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
             rotation=1.0
             if prob is not None and hp is not None:
                 rotation=clip((.5+.5*prob/100)/(.5+.5*hp),.7,1.0)
+            observation=observations.get(pid)
+            if observation and canonical(observation['team']) != canonical(names.get(team, p.get('team_name'))):
+                observation=None
+            baseline_availability,baseline_rotation=availability,rotation
+            availability,rotation=apply_observation(availability,rotation,observation)
             expected=base*scale+(adjusted-base)*.5
             expected=0.0 if availability==0 else expected*availability*rotation if expected>=0 else expected
             mv=number(p.get("mv"))
@@ -255,7 +263,8 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
                      points_per_asking_million=round(expected/(ask/1e6),2) if ask and ask>0 else None,
                      availability=availability,rotation=rotation,workload_known=bool(ow.get("known")),
                      own_rest=number(ow.get("rest_hours")),opponent_rest=number(op.get("rest_hours")),
-                     selected=pid in selected,model=chosen,scale=scale)
+                     selected=pid in selected,model=chosen,scale=scale,ligainsider=observation,
+                     baseline_availability=baseline_availability,baseline_rotation=baseline_rotation)
             all_rows.append(row)
             conn.execute("INSERT OR IGNORE INTO final_player_forecasts VALUES (?,?,?,?,?,?,?,?,?)",(*key,day,stamp,pid,int(pid in selected),row["expected"],json.dumps(row,allow_nan=False)))
     own=[r for r in all_rows if r["group"]=="squad"]
@@ -268,6 +277,10 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
     plans=optimize(own,budget)
     actual_selected=[r for r in own if r["selected"]]
     total=sum(r["expected"] for r in actual_selected)
+    print("\n=== LIGAINSIDER CONTEXT ===")
+    for r in all_rows:
+        if r["ligainsider"]:
+            print(json.dumps({k:r[k] for k in ("player_id","name","ligainsider","baseline_availability","baseline_rotation","availability","rotation","expected")},ensure_ascii=False))
     print("\n=== FINAL SQUAD POINTS ===")
     cols=["name","position","raw","expected","risk","availability","rotation","own_rest","opponent_rest","mv","points_per_million","selected"]
     if own:
