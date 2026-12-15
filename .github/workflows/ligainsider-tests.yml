@@ -1,7 +1,7 @@
 name: LigaInsider adapter tests
 on:
   push:
-    branches: [feature/ligainsider-context, fix/ligainsider-runtime-coverage]
+    branches: [feature/ligainsider-context, fix/ligainsider-runtime-coverage, fix/ligainsider-not-listed]
   pull_request:
     paths:
       - 'features/ligainsider.py'

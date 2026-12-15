@@ -34,7 +34,9 @@ def main():
         return 2
     observations=collect_html(day,now,[],names,get,competition)
     print(f"LIVE CHECK: ST {day}, clubs={len({r['team'] for r in observations.values()})}/{len(names)}, players={len(observations)}")
-    for pid in ("2897","2068","11886","2863","118"):
+    from collections import Counter
+    print("Status counts:", dict(Counter(r["status"] for r in observations.values())))
+    for pid in ("2897","2068","11886","2863","118","173","7269","1671"):
         row=observations.get(pid)
         print(f"Player {pid}: {row['status'] if row else 'not matched'}")
     return 0 if observations else 3

@@ -6,7 +6,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from unittest.mock import patch
 from features.ligainsider import load_observations, apply_observation, refresh_feed
-from features.ligainsider_html import parse_lineup, match_players, collect_html, schedule_fixtures, roster_names, BERLIN
+from features.ligainsider_html import parse_lineup, match_players, collect_html, schedule_fixtures, roster_names, not_listed_players, BERLIN
 
 class LigaInsiderTests(unittest.TestCase):
     def test_factors(self):
@@ -15,6 +15,15 @@ class LigaInsiderTests(unittest.TestCase):
         self.assertEqual(apply_observation(1,1,{"status":"bench"}),(1,.65))
         self.assertEqual(apply_observation(1,1,{"status":"out"}),(0,1))
         self.assertEqual(apply_observation(1,1,None),(1,1))
+
+    def test_omission_and_competition_factors(self):
+        self.assertEqual(apply_observation(1,1,{"status":"not_listed"}),(1,.65))
+        self.assertEqual(apply_observation(0,1,{"status":"not_listed"}),(0,.65))
+        self.assertEqual(apply_observation(1,.5,{"status":"not_listed"}),(1,.5))
+        self.assertEqual(apply_observation(1,1,{"status":"alternative","competition_count":2}),(1,.8))
+        self.assertEqual(apply_observation(1,.77,{"status":"alternative","competition_count":2}),(1,.77))
+        self.assertEqual(apply_observation(1,1,{"status":"alternative","competition_count":3}),(1,.7))
+        self.assertEqual(apply_observation(1,1,{"status":"unknown"}),(1,1))
 
     def test_freshness_and_matchday(self):
         now=datetime(2026,12,14,22,tzinfo=timezone.utc)
@@ -88,6 +97,18 @@ class HTMLTests(unittest.TestCase):
         self.assertEqual(set(match_players(rows,roster)),{"123","124"})
         self.assertEqual(set(match_players(rows,roster+[{"i":125,"fn":"Player","ln":"0"}])),{"124"})
 
+    def test_omission_requires_complete_identity_coverage(self):
+        rows=self.parse()
+        roster=[{"i":123+i,"fn":"Player","ln":str(i)} for i in range(11)]
+        roster += [{"i":200,"fn":"Other","ln":"Player"},{"i":201,"fn":"Unlisted","ln":"Example"}]
+        matched=match_players(rows,roster)
+        self.assertEqual(len(matched),len(rows))
+        self.assertEqual(not_listed_players(rows,roster,matched),{"201"})
+        self.assertEqual(not_listed_players(rows,roster[:-2]+roster[-1:],match_players(rows,roster[:-2]+roster[-1:])),set())
+        self.assertEqual(not_listed_players(rows,roster+[{"i":202}],matched),set())
+        self.assertEqual(not_listed_players(rows,roster+[{}],matched),set())
+        self.assertEqual(not_listed_players(rows,roster+[roster[-1]],matched),set())
+
 class CollectorTests(unittest.TestCase):
     def setUp(self):
         self.now=datetime.now(timezone.utc).replace(second=0,microsecond=0)
@@ -123,6 +144,30 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(set(rows),{"123"})
         self.assertEqual(rows["123"]["status"],"starter")
         self.assertEqual(rows["123"]["matchday"],14)
+
+    def test_complete_pipeline_records_unlisted(self):
+        date=self.kickoff.astimezone(BERLIN).strftime("%d.%m.%Y | %H:%M")
+        updated=self.now.astimezone(BERLIN).strftime("%d.%m.%Y %H:%M")
+        cells="".join(f'<div class="player_position_column"><a href="/player-{i}_{i+100}/">Player {i}</a></div>' for i in range(11))
+        html=(f'<h1>Voraussichtliche Aufstellung</h1><h2>RB Leipzig</h2>'
+              f'<div>{date} gegen Borussia Dortmund</div>'
+              f'<div class="player_position_row">{cells}</div>'
+              f'<div>Letzte Aktualisierung: {updated}</div><h2>KADER</h2>')
+        def get(path):
+            if path.endswith("/matchdays"):
+                return self.schedule
+            if path.endswith("/teams/7/teamprofile"):
+                return {"it":[{"i":123+i,"fn":"Player","ln":str(i)} for i in range(11)]+[{"i":999,"ln":"Unlisted"}]}
+            raise AssertionError(path)
+        with patch.dict(os.environ,{"LIGAINSIDER_HTML":"1"}), \
+             patch("features.ligainsider_html.permitted"), \
+             patch("features.ligainsider_html.cached_html",return_value=(html,self.now)), \
+             patch("features.ligainsider_html.load_cached_names",return_value={}):
+            rows=collect_html(14,self.now,[],{7:"Leipzig",8:"Dortmund"},get,1)
+        self.assertEqual(len(rows),12)
+        self.assertEqual(rows["999"]["status"],"not_listed")
+        self.assertEqual(rows["999"]["evidence"],"complete_lineup_and_current_club_roster")
+        self.assertEqual(rows["123"]["status"],"starter")
 
 if __name__=="__main__":
     unittest.main()
