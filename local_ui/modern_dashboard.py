@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 POS={1:"TW",2:"ABW",3:"MF",4:"ST"}
 STATUS={"starter":"Startelfprognose","alternative":"Positionskonkurrenz","not_listed":"Nicht aufgeführt","bench":"Bank","out":"Ausfall","doubtful":"Fraglich","unknown":"Unbekannt"}
-TABS=[("overview","Übersicht"),("squad","Mein Kader"),("lineup","Aufstellung"),("market","Transfermarkt"),("opponents","Mitmanager & P2P"),("recent-points","Spielerbewertung"),("accuracy","Modellkontrolle"),("bid-panel","Gebote"),("history","Runs"),("analysis","Analyse")]
+TABS=[("overview","Übersicht"),("squad","Mein Kader"),("lineup","Aufstellung"),("market","Transfermarkt"),("opponents","Mitmanager & P2P"),("recent-points","Spielerbewertung"),("accuracy","Modellkontrolle"),("bid-panel","Gebote"),("history","Runs"),("analysis","Analyse"),("chatgpt-panel","ChatGPT")]
 
 def esc(v):
     return html.escape(str(v if v is not None else "–"),quote=True)
@@ -199,7 +199,7 @@ def player_row(p,group):
     market=p.get("on_market",group=="market")
     p2p=group=="opponent" and p.get("roster_verified") and not market and status in ("starter","alternative") and p.get("source")!="fallback" and p.get("availability_status")=="Kein Ausfall gemeldet" and num(p.get("availability"))==1 and mv is not None and mv>0 and (num(p.get("expected")) or 0)>0
     attrs={"owner":owner,"position":p.get("position"),"status":status,"selection":slot,"market":"yes" if market else "no","price":mv/1e6 if mv is not None else "","p2p":"yes" if p2p else "no"}
-    cells=[cell(name,'<strong>'+esc(name)+'</strong><small class="md-sub">'+esc(club or "Verein unbekannt")+'</small>'),cell(POS.get(p.get("position"),"–"))]
+    cells=[cell(name,'<strong>'+esc(name)+'</strong><small class="md-sub">'+esc(club or "Verein unbekannt")+'</small>'+('<a class="md-bid-link" href="#bid-panel" data-player="'+esc(p.get("player_id"))+'" data-name="'+esc(name)+'">Gebot vorbereiten</a>' if group!="squad" and str(p.get("player_id","")).isdigit() else "")),cell(POS.get(p.get("position"),"–"))]
     if group=="opponent":
         cells += [cell(owner),cell(slot,esc({"selected":"Aufgestellt","not_selected":"Nicht aufgestellt","unknown":"Unbekannt"}.get(slot,"Unbekannt")))]
     elif group=="squad":
@@ -333,3 +333,173 @@ def render_logs(runs):
         except OSError:
             pass
     return ''.join(rows) or "Noch keine gespeicherten Runs."
+
+CSS="""
+:root{color-scheme:dark;--md-bg:#0d121b;--md-surface:#151d29;--md-raised:#1b2635;--md-border:#2b394b;--md-text:#ebf1f8;--md-muted:#a2b1c3;--md-blue:#8bbcff;--md-green:#81d9ae;--md-red:#ff9b9f;--md-amber:#f6cb83}
+body:has(.md-nav),body.md-active{background:var(--md-bg)!important;color:var(--md-text)!important;font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif!important;font-size:14px;line-height:1.55;max-width:1600px!important;margin:0 auto!important;padding:clamp(12px,2.4vw,36px)!important;box-sizing:border-box}
+body:has(.md-nav) *,body.md-active *{box-sizing:border-box}
+body:has(.md-nav) h1,body.md-active h1{font-size:clamp(24px,3vw,34px);line-height:1.2;letter-spacing:-.04em;margin:8px 0 16px}
+body:has(.md-nav) section,body.md-active section{background:var(--md-surface);border:1px solid var(--md-border);border-radius:16px;padding:clamp(15px,2vw,24px);margin:14px 0;box-shadow:0 10px 24px #0002}
+.md-nav{display:flex;position:sticky;top:0;z-index:10;align-items:center;gap:6px;overflow-x:auto;flex-wrap:nowrap;padding:10px 4px;margin:0 0 18px;background:var(--md-bg);scrollbar-width:thin}
+.md-nav a{border:1px solid transparent;border-radius:8px;padding:9px 13px;color:var(--md-muted);font-size:13px;font-weight:650;white-space:nowrap;line-height:1.2}
+.md-nav a[aria-current="page"]{background:#263b57;color:#e5efff;border-color:#41628a}
+.md-nav a:hover,.md-action-grid a:hover{color:#fff;border-color:#5c7da1}
+.md-section-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:18px}
+.md-section-head h2{font-size:clamp(21px,2.5vw,27px);letter-spacing:-.025em;margin:0}
+.md-section-head p{margin:5px 0 0}
+.md-panel h3{font-size:16px;margin:24px 0 12px}
+.md-metrics{grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px}
+.md-metric{background:var(--md-raised);border-color:var(--md-border);border-radius:12px;padding:16px;min-width:0}
+.md-metric strong{font-size:clamp(20px,2.6vw,28px);line-height:1.25;font-variant-numeric:tabular-nums;letter-spacing:-.04em;margin:9px 0 6px}
+.md-metric span,.md-metric small,.md-sub{display:block;color:var(--md-muted);font-size:12px;font-weight:500;line-height:1.4}
+.md-notice{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;padding:12px 14px;margin-bottom:16px;background:#1a293a;border:1px solid #354a63;border-radius:10px;font-size:13px}
+.md-notice span{color:var(--md-muted)}
+.md-action-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:18px}
+.md-action-grid a{display:flex;flex-direction:column;gap:6px;padding:14px 16px;border:1px solid var(--md-border);border-radius:12px;text-decoration:none;background:#172333;color:var(--md-blue)}
+.md-action-grid span{color:var(--md-muted);font-size:12px}
+.md-filters{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin:16px 0}
+.md-filters label{display:flex;flex-direction:column;gap:4px;flex:1 1 125px;min-width:0;font-size:12px;color:var(--md-muted);font-weight:600}
+.md-filters label:first-child{flex-basis:190px}
+body:has(.md-nav) input:not([type="hidden"]):not([type="range"]),body:has(.md-nav) select,body:has(.md-nav) textarea,.md-filters input,.md-filters select{background:#101823;color:var(--md-text);border:1px solid #3b4b60;border-radius:8px;padding:9px 11px;max-width:100%;font:inherit}
+.md-filters input,.md-filters select{width:100%;min-height:40px}
+body:has(.md-nav) button:not(.md-sort),.md-secondary,.md-shortcuts button{border:1px solid #415d7c;border-radius:8px;padding:10px 14px;font:inherit;font-weight:650;background:#234162;color:#edf5ff;cursor:pointer}
+body:has(.md-nav) button:not(.md-sort):hover{background:#31577e}
+body:has(.md-nav) button:disabled{opacity:.5;cursor:not-allowed}
+.md-filters output{flex-basis:100%;font-size:12px;color:var(--md-muted)}
+.md-shortcuts{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0 8px}
+.md-table-wrap{overflow:auto;max-height:68vh;border:1px solid var(--md-border);border-radius:10px;overscroll-behavior:contain}
+.md-table{font-size:13px;width:100%;border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums}
+.md-table thead th{position:sticky;top:0;z-index:2;background:#202c3b;border-bottom:1px solid #3a4b60;padding:0;color:var(--md-muted)}
+.md-sort{display:block;width:100%;background:transparent!important;color:var(--md-muted)!important;border:0!important;border-radius:0!important;text-align:inherit;padding:12px 10px!important;font:inherit!important;font-size:12px!important;font-weight:650!important;cursor:pointer;white-space:nowrap}
+.md-sort span{opacity:.55}
+.md-table td{padding:10px 11px;border-bottom:1px solid #263446}
+.md-table tr:nth-child(even){background:#192230}
+.md-table tr:hover{background:#233348}
+.md-table td:first-child,.md-table th:first-child{position:sticky;left:0;z-index:1;background:#192433;text-align:left;min-width:120px}
+.md-table th:first-child{z-index:3;background:#202c3b}
+.md-table td:first-child strong{font-weight:650}
+.md-sub{margin:3px 0 0}
+.md-bid-link{display:block;font-size:11px;color:var(--md-blue);text-decoration:none;margin-top:3px}
+.md-status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;border:1px solid #405064;border-radius:6px;font-size:11px;font-weight:650;padding:4px 7px;background:#243244;color:#bdcadd}
+.md-status i{width:6px;height:6px;border-radius:100%;background:currentColor}
+.md-starter{color:var(--md-green);background:#17342e;border-color:#31564c}
+.md-alternative,.md-not_listed,.md-bench,.md-doubtful{color:var(--md-amber);background:#393024;border-color:#665235}
+.md-out{color:var(--md-red);background:#3a252e;border-color:#6b414d}
+.md-empty{padding:20px;border:1px dashed var(--md-border);border-radius:10px;color:var(--md-muted)}
+.md-plan{border:1px solid var(--md-border);border-radius:12px;padding:14px 16px;margin:10px 0;background:#192433}
+.md-plan summary{display:flex;gap:16px;justify-content:space-between;align-items:center;cursor:pointer;flex-wrap:wrap}
+.md-plan summary strong{font-size:20px}
+.md-plan summary span:first-child{font-weight:650;flex:1}
+.md-pitch{max-width:760px;margin:18px auto;background:repeating-linear-gradient(0deg,#1d503f 0,#1d503f 55px,#225943 55px,#225943 110px);border:1px solid #5b8c76;border-radius:12px;padding:16px 6px;position:relative}
+.md-pitch-line{display:flex;justify-content:center;align-items:center;gap:clamp(5px,2vw,24px);margin:8px 0;min-height:74px}
+.md-pitch-player{flex:1;max-width:125px;min-width:0;display:flex;flex-direction:column;align-items:center;font-size:12px;text-align:center;color:#fff}
+.md-pitch-player strong{max-width:100%;overflow-wrap:anywhere}
+.md-shirt{display:flex;align-items:center;justify-content:center;width:34px;height:32px;background:#e1ebdf;color:#174b36;clip-path:polygon(25% 0,40% 10%,60% 10%,75% 0,100% 25%,86% 54%,76% 45%,76% 100%,24% 100%,24% 45%,14% 54%,0 25%);font-size:9px;font-weight:800;margin-bottom:4px}
+.md-pitch-player small{color:#e0ede6;font-variant-numeric:tabular-nums}
+.good{color:var(--md-green)!important}.bad{color:var(--md-red)!important}.muted{color:var(--md-muted)!important}
+.md-active [hidden]{display:none!important}
+.md-active a:focus-visible,.md-active button:focus-visible,.md-active input:focus-visible,.md-active select:focus-visible{outline:2px solid #a4caff;outline-offset:3px}
+.md-active .runrow{padding:12px 0;flex-wrap:wrap}
+.md-active .loglink{border-color:var(--md-border);background:#1b2939;color:var(--md-blue)}
+@media(max-width:700px){.md-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.md-metric{padding:12px}.md-metric strong{font-size:19px}.md-nav{margin:0 -4px 12px}.md-table-wrap{max-height:65vh}.md-filters label{flex-basis:calc(50% - 10px)}.md-table td{padding:9px}.md-plan summary{gap:7px}.md-pitch-player{font-size:10px}}
+@media(max-width:350px){.md-metrics{grid-template-columns:1fr}}
+@media print{.md-nav,.md-filters,.md-shortcuts,.md-bid-link{display:none!important}.md-table-wrap{max-height:none;overflow:visible}.md-active section[hidden]{display:block!important}}
+"""
+
+SCRIPT=r"""
+(function(){
+'use strict';
+function init(){
+ const nav=document.querySelector('.md-nav');if(!nav)return;
+ const sections=Array.from(document.querySelectorAll('section'));
+ for(const s of sections){
+   const h=s.querySelector('h2');const label=(h&&h.textContent||'').trim();
+   if(/^Manuelles Gebot/i.test(label)&&!s.id)s.id='bid-panel';
+   if(/^ChatGPT/i.test(label)&&!s.id)s.id='chatgpt-panel';
+   if(/^Run-Historie/i.test(label)&&!s.id)s.id='history';
+   if(/^Analyse$/i.test(label)&&!s.id)s.id='analysis';
+ }
+ const links=Array.from(nav.querySelectorAll('[data-tab]'));
+ const views=new Map();
+ for(const a of links){const id=a.dataset.tab,s=document.getElementById(id);if(s){views.set(id,s)}else{a.hidden=true}}
+ if(!views.has('overview'))return;
+ // Move the existing nav above the original analysis form, preserving every form and handler.
+ const first=Array.from(views.values()).sort((a,b)=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1)[0];
+ if(first&&first.parentNode)first.parentNode.insertBefore(nav,first);
+ document.body.classList.add('md-active');
+ function activate(id,hash=true){
+   if(!views.has(id))id='overview';
+   for(const [k,s] of views)s.hidden=k!==id;
+   for(const a of links){if(a.dataset.tab===id)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')}
+   if(hash&&location.hash!=='#'+id)history.replaceState(null,'','#'+id);
+   if(hash)views.get(id).scrollIntoView({block:'start',behavior:'instant'});
+ }
+ function fromHash(){const id=location.hash.slice(1);activate(views.has(id)?id:'overview',false)}
+ window.addEventListener('hashchange',fromHash);
+ fromHash();
+ document.addEventListener('click',function(e){
+   const action=e.target.closest('a[data-tab],a[data-player]');if(!action)return;
+   if(action.dataset.player){
+     if(!views.has('bid-panel'))return;
+     e.preventDefault();activate('bid-panel');
+     const panel=views.get('bid-panel');
+     const input=panel.querySelector('input[name="player"],input[name="player_id"],input[name="playerId"]');
+     let feedback=panel.querySelector('.md-bid-feedback');
+     if(!feedback){feedback=document.createElement('p');feedback.className='md-bid-feedback muted';feedback.setAttribute('role','status');panel.append(feedback)}
+     const value=action.dataset.player;
+     if(input&&/^\d+$/.test(value)){
+       input.value=value;input.dispatchEvent(new Event('input',{bubbles:true}));
+       const amount=panel.querySelector('input[name="amount"]');if(amount)amount.value='';
+       feedback.textContent=action.dataset.name+' · Spieler-ID '+value+' übernommen. Betrag eingeben und selbst prüfen.';
+       (amount||input).focus();
+     }else{
+       feedback.textContent=action.dataset.name+' · Spieler-ID '+value+' (bitte manuell eintragen).';
+     }
+     return;
+   }
+   if(views.has(action.dataset.tab)){e.preventDefault();activate(action.dataset.tab)}
+ });
+ function attach(box){
+   const table=document.getElementById(box.dataset.table),body=table&&table.tBodies[0];if(!body)return;
+   const controls=Array.from(box.querySelectorAll('[data-filter]'));
+   const state=()=>Object.fromEntries(controls.map(c=>[c.dataset.filter,c.value]));
+   function draw(){
+     const f=state();const q=(f.q||'').trim().toLocaleLowerCase('de');
+     const hasPrice=f.price!==''&&f.price!==undefined&&Number.isFinite(Number(f.price));
+     let count=0;
+     for(const row of body.rows){
+       const d=row.dataset;const match=(!q||row.textContent.toLocaleLowerCase('de').includes(q))&&(!f.position||d.position===f.position)&&(!f.status||d.status===f.status)&&(!f.owner||d.owner===f.owner)&&(!hasPrice||d.price!==''&&Number.isFinite(Number(d.price))&&Number(d.price)<=Number(f.price))&&(!f.selection||f.selection==='off'&&d.market==='no'||f.selection==='bench'&&d.selection==='not_selected'||f.selection==='p2p'&&d.p2p==='yes');
+       row.hidden=!match;if(match)count++;
+     }
+     const out=box.querySelector('[data-count]');if(out)out.textContent=count+' von '+body.rows.length+' Spielern';
+   }
+   controls.forEach(c=>c.addEventListener('input',draw));
+   box.querySelector('[data-reset]')?.addEventListener('click',()=>{controls.forEach(c=>c.value='');draw()});
+   if(table.id==='opponents-table')document.querySelectorAll('[data-preset]').forEach(b=>b.addEventListener('click',()=>{controls.forEach(c=>c.value=c.dataset.filter==='selection'?b.dataset.preset:'');draw()}));
+   draw();
+ }
+ document.querySelectorAll('.md-filters').forEach(attach);
+ for(const table of document.querySelectorAll('.md-table')){
+   const body=table.tBodies[0];if(!body)continue;
+   for(const button of table.querySelectorAll('.md-sort')){
+     button.addEventListener('click',()=>{
+       const col=Number(button.dataset.col),th=button.closest('th'),dir=th.getAttribute('aria-sort')==='descending'?1:-1;
+       for(const h of table.querySelectorAll('th'))h.removeAttribute('aria-sort');
+       th.setAttribute('aria-sort',dir===1?'ascending':'descending');
+       const rows=Array.from(body.rows);
+       rows.sort((a,b)=>{
+         const ca=a.cells[col],cb=b.cells[col],x=ca.dataset.sort,y=cb.dataset.sort;
+         if(x!==''&&y!=='')return dir*(Number(x)-Number(y));
+         const sa=ca.textContent.trim(),sb=cb.textContent.trim();
+         const missing=v=>v==='–'||v==='Unbekannt'||v==='';
+         if(missing(sa)!==missing(sb))return missing(sa)?1:-1;
+         return dir*sa.localeCompare(sb,'de',{numeric:true});
+       });
+       rows.forEach(r=>body.appendChild(r));
+     });
+   }
+ }
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',init,{once:true});else init();
+})();
+"""
