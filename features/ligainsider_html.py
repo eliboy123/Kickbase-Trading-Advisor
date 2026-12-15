@@ -158,9 +158,11 @@ def roster_names(competition_id, tid, get, cached_names):
     rows=[]
     for p in raw:
         if not isinstance(p,dict):
+            rows.append({})  # incomplete roster must not imply negative evidence
             continue
         pid=id_text(p.get("i") or p.get("pi"))
         if not pid.isdigit():
+            rows.append({})
             continue
         local=cached_names.get((id_text(tid),pid),{})
         first=p.get("fn") or p.get("firstName") or local.get("fn")
@@ -209,6 +211,25 @@ def match_players(rows, roster):
                 else:
                     result[pid]=row
     return {k:v for k,v in result.items() if v is not None}
+
+def not_listed_players(rows, roster, matched):
+    """Negative lineup evidence only after every forecast candidate is matched.
+
+    This is not a bench or injury confirmation. An incomplete/ambiguous
+    roster or candidate mapping never produces a not_listed observation.
+    """
+    if not rows or len(matched)!=len(rows):
+        return set()
+    ids=[id_text(p.get("i")) for p in roster]
+    if not ids or any(not pid.isdigit() for pid in ids) or len(set(ids))!=len(ids):
+        return set()
+    if any(not (name_forms(p.get("ln")) | name_forms(p.get("display"))) for p in roster):
+        return set()
+    if not set(matched).issubset(ids):
+        return set()
+    if len({r.get("li_id") for r in matched.values()})!=len(rows):
+        return set()
+    return set(ids)-set(matched)
 
 def fetch(url, limit=2_000_000):
     with requests.get(url,headers={"User-Agent":AGENT,"Accept":"text/html,text/plain"},timeout=(4,10),allow_redirects=False,stream=True) as resp:
@@ -295,6 +316,9 @@ def collect_html(day, now, matches, names, get, competition_id):
     cached_names=load_cached_names()
     result={}
     covered=0
+    matched_total=0
+    omitted_total=0
+    complete_clubs=0
     reasons=Counter()
     for tid,team in names.items():
         path=TEAM_PATHS.get(canonical(team))
@@ -348,16 +372,30 @@ def collect_html(day, now, matches, names, get, competition_id):
                 reasons["no player matches"]+=1
                 continue
             covered+=1
+            matched_total+=len(matched)
             for pid,row in matched.items():
                 result[pid]=dict(status=row["status"],team=team,matchday=int(day),
                     source_url=url,observed_at=retrieved.isoformat(),
                     editorial_at=row["editorial_at"],competition_count=row["competition_count"],
                     ligainsider_id=row["li_id"])
+            omitted=not_listed_players(rows,roster,matched)
+            if omitted:
+                complete_clubs+=1
+                omitted_total+=len(omitted)
+                for pid in sorted(omitted):
+                    result[pid]=dict(status="not_listed",team=team,matchday=int(day),
+                        source_url=url,observed_at=retrieved.isoformat(),
+                        editorial_at=rows[0]["editorial_at"],
+                        evidence="complete_lineup_and_current_club_roster",
+                        competition_count=None,ligainsider_id=None)
+                print(f"LigaInsider {team}: not_listed={len(omitted)} (not an injury/bench confirmation)")
+            elif len(matched)<len(rows) or len(roster)>len(matched):
+                print(f"LigaInsider {team}: incomplete identity coverage; no not_listed inference")
         except (ValueError,TypeError,KeyError,AttributeError,OSError,requests.RequestException) as exc:
             reasons[type(exc).__name__]+=1
             print(f"LigaInsider {team}: unavailable ({type(exc).__name__}: {str(exc)[:180]})")
             if isinstance(exc,ValueError) and str(exc) in ("HTTP 403","HTTP 429"):
                 print("LigaInsider: server denied or rate-limited requests; stopping.")
                 break
-    print(f"LigaInsider HTML: {covered}/{len(names)} teams, {len(result)} matched players; skipped={dict(reasons)}")
+    print(f"LigaInsider HTML: {covered}/{len(names)} teams, {matched_total} matched lineup candidates; {omitted_total} not_listed from {complete_clubs} clubs; {len(result)} total observations; skipped={dict(reasons)}")
     return result
