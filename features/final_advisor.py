@@ -11,8 +11,9 @@ from features.espn_workload import collect_workload, canonical
 
 from features.ligainsider import load_observations, apply_observation
 from features.ligainsider_html import collect_html
+from features.ligainsider_opponents import register_context, clear_context
 
-VERSION="final-v2-ligainsider"
+VERSION="final-v3-ligainsider-opponents"
 FORMATIONS={(3,4,3),(3,5,2),(4,3,3),(4,4,2),(4,5,1),(5,2,3),(5,3,2),(5,4,1)}
 
 def status_factor(p):
@@ -83,6 +84,7 @@ def optimize(rows,budget=None):
     return best
 
 def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,deadline,squad_df,market_df,archived_lineup,competition_id):
+    clear_context()
     now=dt(stamp)
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS final_workload_history (
@@ -215,6 +217,57 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
     name_to_team={canonical(n):t for t,n in names.items()}
     # Selected snapshot is authoritative for points and membership; use full roster metadata where available.
     selected_rows={ident(p["player_id"]):p for p in archived_lineup.to_dict("records")}
+    def score_player(p, group):
+        pid=ident(p.get("player_id"))
+        team=ident(p.get("team_id"))
+        if team not in names:
+            team=name_to_team.get(canonical(p.get("team_name")))
+        base=number(p.get("last5_avg_points"))
+        source="last5"
+        if base is None:
+            base=number(p.get("season_avg_points"))
+            source="season"
+        if base is None:
+            base=number(selected_rows.get(pid,{}).get("expected_points"))
+            if base is None:
+                base=40.0
+            source="fallback"
+        opp,home,of,kickoff=context(matches,day,now,team)
+        hp,form,vol=past_stats(cache,pid,now,key[1])
+        ow,op=workload.get(team,{}),workload.get(opp,{})
+        x=features(base,of,home,form,ow,op)
+        adjusted=predict(base,x,w)
+        availability=status_factor(p)
+        prob=number(p.get("start_11_est_pct"))
+        # A recent minutes rate is not a calibrated start probability;
+        # only downweight a deterioration relative to longer history.
+        rotation=1.0
+        if prob is not None and hp is not None:
+            rotation=clip((.5+.5*prob/100)/(.5+.5*hp),.7,1.0)
+        observation=observations.get(pid)
+        if observation and canonical(observation['team']) != canonical(names.get(team, p.get('team_name'))):
+            observation=None
+        baseline_availability,baseline_rotation=availability,rotation
+        availability,rotation=apply_observation(availability,rotation,observation)
+        unadjusted=base*scale+(adjusted-base)*.5
+        baseline_expected=0.0 if baseline_availability==0 else unadjusted*baseline_availability*baseline_rotation if unadjusted>=0 else unadjusted
+        expected=0.0 if availability==0 else unadjusted*availability*rotation if unadjusted>=0 else unadjusted
+        mv=number(p.get("mv"))
+        ask=number(p.get("listing_price"))
+        growth=number(p.get("predicted_mv_target"))
+        risk=(vol if vol is not None else 60)+(1-availability)*80+(1-rotation)*50
+        row=dict(player_id=pid,name=str(p.get("last_name") or pid),group=group,team=team,opponent=opp,
+                 position=int(number(p.get("position")) or 0),raw=base,source=source,expected=round(expected,2),context_features=x.tolist(),
+                 risk=round(risk,2),mv=mv,listing_price=ask,daily_mv_change=growth,
+                 points_per_million=round(expected/(mv/1e6),2) if mv and mv>0 else None,
+                 points_per_asking_million=round(expected/(ask/1e6),2) if ask and ask>0 else None,
+                 availability=availability,rotation=rotation,workload_known=bool(ow.get("known")),
+                 own_rest=number(ow.get("rest_hours")),opponent_rest=number(op.get("rest_hours")),
+                 selected=pid in selected if group!="opponent" else number(p.get("lineup_slot")) is not None,model=chosen,scale=scale,ligainsider=observation,
+                 baseline_availability=baseline_availability,baseline_rotation=baseline_rotation,
+                 baseline_expected=round(baseline_expected,2),ligainsider_delta=round(expected-baseline_expected,2))
+        return row
+
     for group,frame in (("squad",squad_df),("market",market_df)):
         if frame is None or frame.empty:
             continue
@@ -226,82 +279,9 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
             seen.add(pid)
             if group=="squad" and pid in selected_rows:
                 p={**selected_rows[pid],**p}
-            team=ident(p.get("team_id"))
-            if team not in names:
-                team=name_to_team.get(canonical(p.get("team_name")))
-            base=number(p.get("last5_avg_points"))
-            source="last5"
-            if base is None:
-                base=number(p.get("season_avg_points"))
-                source="season"
-            if base is None:
-                base=number(selected_rows.get(pid,{}).get("expected_points"))
-                if base is None:
-                    base=40.0
-                source="fallback"
-            opp,home,of,kickoff=context(matches,day,now,team)
-            hp,form,vol=past_stats(cache,pid,now,key[1])
-            ow,op=workload.get(team,{}),workload.get(opp,{})
-            x=features(base,of,home,form,ow,op)
-            adjusted=predict(base,x,w)
-            availability=status_factor(p)
-            prob=number(p.get("start_11_est_pct"))
-            # A recent minutes rate is not a calibrated start probability;
-            # only downweight a deterioration relative to longer history.
-            rotation=1.0
-            if prob is not None and hp is not None:
-                rotation=clip((.5+.5*prob/100)/(.5+.5*hp),.7,1.0)
-            observation=observations.get(pid)
-            if observation and canonical(observation['team']) != canonical(names.get(team, p.get('team_name'))):
-                observation=None
-            baseline_availability,baseline_rotation=availability,rotation
-            availability,rotation=apply_observation(availability,rotation,observation)
-            unadjusted=base*scale+(adjusted-base)*.5
-            baseline_expected=0.0 if baseline_availability==0 else unadjusted*baseline_availability*baseline_rotation if unadjusted>=0 else unadjusted
-            expected=0.0 if availability==0 else unadjusted*availability*rotation if unadjusted>=0 else unadjusted
-            mv=number(p.get("mv"))
-            ask=number(p.get("listing_price"))
-            growth=number(p.get("predicted_mv_target"))
-            risk=(vol if vol is not None else 60)+(1-availability)*80+(1-rotation)*50
-            row=dict(player_id=pid,name=str(p.get("last_name") or pid),group=group,team=team,opponent=opp,
-                     position=int(number(p.get("position")) or 0),raw=base,source=source,expected=round(expected,2),context_features=x.tolist(),
-                     risk=round(risk,2),mv=mv,listing_price=ask,daily_mv_change=growth,
-                     points_per_million=round(expected/(mv/1e6),2) if mv and mv>0 else None,
-                     points_per_asking_million=round(expected/(ask/1e6),2) if ask and ask>0 else None,
-                     availability=availability,rotation=rotation,workload_known=bool(ow.get("known")),
-                     own_rest=number(ow.get("rest_hours")),opponent_rest=number(op.get("rest_hours")),
-                     selected=pid in selected,model=chosen,scale=scale,ligainsider=observation,
-                     baseline_availability=baseline_availability,baseline_rotation=baseline_rotation,
-                     baseline_expected=round(baseline_expected,2),ligainsider_delta=round(expected-baseline_expected,2))
+            row=score_player(p, group)
             all_rows.append(row)
             conn.execute("INSERT OR IGNORE INTO final_player_forecasts VALUES (?,?,?,?,?,?,?,?,?)",(*key,day,stamp,pid,int(pid in selected),row["expected"],json.dumps(row,allow_nan=False)))
-    # Other managers: read-only context for P2P candidates; never mix into own XI.
-    if observations:
-        print("\n=== LIGAINSIDER OPPONENT CONTEXT ===")
-        try:
-            managers=get(f"/leagues/{key[0]}/ranking").get("us",[])
-            for manager in managers:
-                mid=ident(manager.get("i"))
-                if not mid or mid==key[2]:
-                    continue
-                try:
-                    roster=get(f"/leagues/{key[0]}/managers/{mid}/squad").get("it")
-                    if not isinstance(roster,list):
-                        raise ValueError("unrecognized roster")
-                    for player in roster:
-                        pid=ident(player.get("i"))
-                        observation=observations.get(pid)
-                        if not observation:
-                            continue
-                        team=names.get(ident(player.get("tid")),player.get("tn"))
-                        if not team or canonical(team)!=canonical(observation["team"]):
-                            continue
-                        print(json.dumps(dict(manager=manager.get("n"),player_id=pid,
-                            name=player.get("ln"),ligainsider=observation),ensure_ascii=False))
-                except Exception as exc:
-                    print(f"LigaInsider opponent context unavailable ({type(exc).__name__})")
-        except Exception as exc:
-            print(f"LigaInsider opponent roster lookup unavailable ({type(exc).__name__})")
     own=[r for r in all_rows if r["group"]=="squad"]
     market=[r for r in all_rows if r["group"]=="market"]
     budget=None
@@ -345,3 +325,6 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
     print(f"Indicative historical reference residual band={band}; n={len(errors)}; not a calibrated probability interval.")
     decision=dict(version=VERSION,model=chosen,reference=reference[1] if reference else None,expected=total,band=band,plans=plans,budget=budget)
     conn.execute("INSERT OR IGNORE INTO final_decisions VALUES (?,?,?,?,?,?)",(*key,day,stamp,json.dumps(decision,allow_nan=False)))
+    # The existing detailed opponent inventory is produced later in daily_predictions.
+    # Register only after the own/market forecasts completed successfully.
+    register_context(day, stamp, score_player, market_ids={r['player_id'] for r in market}, own_ids={r['player_id'] for r in own})
