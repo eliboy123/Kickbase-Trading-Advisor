@@ -135,6 +135,21 @@ def totals(text):
         realized=get(r"^Known realized P&L:\s*([+-]?[\d.,]+) EUR",text),
         unrealized=get(r"^Known unrealized P&L:\s*([+-]?[\d.,]+) EUR",text))
 
+def bid_rows(text,players):
+    by_id={str(p.get("player_id")):p for p in players}
+    out=[]
+    for line in block(text,"MY OPEN BIDS").splitlines():
+        m=re.match(r"^\s*\d+\s+(\d+)\s+.*?\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\S+)\s+(\S+)\s*$",line)
+        if not m:
+            continue
+        pid,mv,ask,bid,expiry,trend=m.groups()
+        p=by_id.get(pid,{})
+        out.append((pid,p.get("name") or "ID "+pid,integer_text(mv),integer_text(ask),integer_text(bid),num(expiry)))
+    t=totals(text)
+    if t["bid_count"]!=len(out) or any(row[4] is None for row in out) or sum(row[4] for row in out)!=t["bid_total"]:
+        return []
+    return out
+
 def standings(text):
     out=[]
     for line in block(text,"LEAGUE STANDINGS").splitlines():
@@ -206,19 +221,21 @@ def player_row(p,group):
         cells += [cell(slot,esc("XI" if slot=="selected" else "Bank"))]
     cells += [cell(status,badge(status,p.get("competition_count",obs.get("competition_count")),p.get("availability"))),
         cell(p.get("expected"),'<strong>'+fmt(p.get("expected"),2)+'</strong>'),
+        cell(p.get("baseline_expected"),esc(fmt(p.get("baseline_expected"),2))),
         cell(p.get("ligainsider_delta"),esc(signed(p.get("ligainsider_delta"),2)),tone(p.get("ligainsider_delta"))),
         cell(mv,esc(money(mv))),
         cell(p.get("daily_mv_change"),esc(signed(p.get("daily_mv_change"))+(" €" if num(p.get("daily_mv_change")) is not None else "")),tone(p.get("daily_mv_change"))),
         cell(p.get("points_per_million"),esc(fmt(p.get("points_per_million"),2)))]
     if group=="market":
         cells.append(cell(p.get("listing_price"),esc(money(p.get("listing_price")))))
+        cells.append(cell(p.get("points_per_asking_million"),esc(fmt(p.get("points_per_asking_million"),2))))
     if group=="opponent":
         cells.append(cell("Ja" if market else "Nein"))
     cells += [cell(p.get("risk"),esc(fmt(p.get("risk")))),cell(p.get("source"),esc({"last5":"Letzte 5","season":"Saison","fallback":"Ersatzwert"}.get(p.get("source"),"Unbekannt")))]
     return '<tr '+ ' '.join('data-'+k+'="'+esc(v)+'"' for k,v in attrs.items())+'>'+''.join(cells)+'</tr>'
 
 def players_panel(ident,title,description,players,group):
-    headers=["Spieler","Pos."]+(["Manager","Fantasy-XI"] if group=="opponent" else ["Fantasy-XI"] if group=="squad" else [])+["LigaInsider","Prognose","LI Δ","Marktwert","MW/Tag","Pkt./Mio."]+(["Angebot"] if group=="market" else ["Am Markt"] if group=="opponent" else [])+["Risiko","Basis"]
+    headers=["Spieler","Pos."]+(["Manager","Fantasy-XI"] if group=="opponent" else ["Fantasy-XI"] if group=="squad" else [])+["LigaInsider","Prognose","Ohne LI","LI Δ","Marktwert","MW/Tag","Pkt./Mio."]+(["Angebot","Pkt./Mio. Angebot"] if group=="market" else ["Am Markt"] if group=="opponent" else [])+["Risiko","Basis"]
     ordered=sorted(players,key=lambda p:num(p.get("expected")) if num(p.get("expected")) is not None else -math.inf,reverse=True)
     return panel(ident,title,description,filters(ident+"-table",{str(p["manager"]) for p in players if p.get("manager")},group=="opponent")+table(headers,[player_row(p,group) for p in ordered],ident+"-table"))
 
@@ -240,10 +257,12 @@ def manager_summary(opponents,raw):
     rank={n:(i+1,pts) for i,(n,pts) in enumerate(standings(raw))}
     budgets=budget_rows(raw)
     result=[]
+    coverage=re.search(r"LigaInsider opponents: \d+/(\d+) linked; (\d+)/(\d+) scored; (\d+)/(\d+) rosters verified; rejected=(\d+)",raw)
+    complete_run=bool(coverage and coverage[2]==coverage[3] and coverage[4]==coverage[5] and coverage[6]=="0" and int(coverage[2])==len(opponents))
     for name,g in by.items():
         selected=[p for p in g if p.get("fantasy_selection")=="selected"]
         values=[num(p.get("expected")) for p in selected]
-        valid=len(selected)==11 and len({p.get("lineup_slot") for p in selected})==11 and None not in {p.get("lineup_slot") for p in selected} and all(p.get("roster_verified") and p.get("source")!="fallback" for p in g if p in selected) and all(v is not None for v in values)
+        valid=complete_run and len(selected)==11 and len({p.get("lineup_slot") for p in selected})==11 and None not in {p.get("lineup_slot") for p in selected} and all(p.get("roster_verified") and p.get("source")!="fallback" for p in g if p in selected) and all(v is not None for v in values)
         # Match exported scorer's own coverage: no incomplete total labelled complete.
         total=sum(v for v in values if v is not None) if valid else None
         place,pts=rank.get(name,(None,None))
@@ -278,7 +297,15 @@ def render(root,load_dashboard,render_recent=None):
     notice='<div class="md-notice"><strong>'+("Passender abgeschlossener Run" if path else "Gespeicherte Prognose ohne passenden abgeschlossenen Run")+'</strong><span>'+esc(path.name if path else "Zusätzliche Run-Daten werden nicht mit einem anderen Snapshot vermischt.")+'</span></div>'
     action='<div class="md-action-grid"><a href="#lineup" data-tab="lineup"><strong>Aufstellung optimieren</strong><span>Varianten und Deadline-Budget</span></a><a href="#opponents" data-tab="opponents"><strong>P2P-Kandidaten finden</strong><span>'+str(len(opponents))+' Mitmanager-Spieler im Snapshot</span></a><a href="#market" data-tab="market"><strong>Transfermarkt prüfen</strong><span>'+str(len(market))+' Prognosen</span></a><a href="#bid-panel" data-tab="bid-panel"><strong>Gebot vorbereiten</strong><span>Bestehendes Gebotsformular öffnen</span></a></div>'
     finance='<div class="metrics md-metrics">'+metric("Realisierter Trading-P&L",money(t["realized"]),"Bekannte Anschaffungskosten",tone(t["realized"]))+metric("Unrealisierter Trading-P&L",money(t["unrealized"]),"Nur bekannte Kostenbasis",tone(t["unrealized"]))+metric("Eigene Angebote",money(t["listing_total"]),str(t["listing_count"])+" Listings" if t["listing_count"] is not None else "Unbekannt")+metric("LigaInsider · Kader",str(linked)+"/"+str(len(own)),"Verknüpfte Spieler")+'</div>'
-    overview=panel("overview","Spieltag "+str(data["day"])+" · Übersicht",local_date(data["captured"])+" · Letzte gespeicherte Prognose · keine Live-Abfrage",notice+tiles+action+'<h3>Trading & Datenqualität</h3>'+finance+'<p class="muted">MW-Prognosen sind keine liquiden Mittel. Gebote können zusätzlich belasten. Fehlende Werte werden nicht als null ausgegeben.</p>')
+    bids=bid_rows(raw,own+market+opponents)
+    bid_content=""
+    if bids:
+        bid_content='<h3>Offene Gebote</h3>'+table(["Spieler","Marktwert","Angebot","Dein Gebot","Restlaufzeit (h)"],["<tr>"+cell(n)+cell(mv,esc(money(mv)))+cell(ask,esc(money(ask)))+cell(bid,esc(money(bid)))+cell(exp,esc(fmt(exp)))+"</tr>" for pid,n,mv,ask,bid,exp in bids],"bids-table")
+        if balance is not None and t["bid_total"] is not None:
+            bid_content+='<p class="muted">Rechnerischer Kontostand bei Annahme aller bekannten Gebote, vor Verkäufen: '+esc(money(balance-t["bid_total"]))+'. Kein bestätigter Kontostand.</p>'
+    elif t["bid_count"] is not None and t["bid_count"]>0:
+        bid_content='<p class="muted">Gebotssumme verfügbar; Einzelgebote nicht vollständig lesbar. Bitte Run prüfen.</p>'
+    overview=panel("overview","Spieltag "+str(data["day"])+" · Übersicht",local_date(data["captured"])+" · Letzte gespeicherte Prognose · keine Live-Abfrage",notice+tiles+action+bid_content+'<h3>Trading & Datenqualität</h3>'+finance+'<p class="muted">MW-Prognosen sind keine liquiden Mittel. Gebote können zusätzlich belasten. Fehlende Werte werden nicht als null ausgegeben.</p>')
     own_html=players_panel("squad","Mein Kader","LigaInsider und finale Punkteprognose. LI Δ = Veränderung gegenüber der Prognose ohne LigaInsider.",own,"squad")
     market_html=players_panel("market","Transfermarkt","Angebotspreis und Marktwert sind getrennt. Keine automatische Gebotsabgabe.",market,"market")
     cards=[]
@@ -296,15 +323,21 @@ def render(root,load_dashboard,render_recent=None):
     opp_content='<h3>Manager-Übersicht</h3>'+table(["Manager","Rang","Saisonpunkte","Kader","XI","LI-Abdeckung","XI-Prognose","Kaderwert","Kaufspielraum"],rows,"manager-table")+'<p class="muted">Nur vollständige XI mit verifizierten Kaderdaten und ohne Ersatzwerte erhalten eine Gesamtprognose. Gemeinsame Modellkalibrierung, keine garantierten Ergebnisse.</p>'
     if opponents:
         opp_content+='<div class="md-shortcuts"><button type="button" data-preset="p2p">P2P außerhalb des Markts</button><button type="button" data-preset="bench">Nicht aufgestellt</button><button type="button" data-preset="">Alle Spieler</button></div>'
-        opp_content+=filters("opponents-table",{str(p["manager"]) for p in opponents},True)+table(["Spieler","Pos.","Manager","Fantasy-XI","LigaInsider","Prognose","LI Δ","Marktwert","MW/Tag","Pkt./Mio.","Am Markt","Risiko","Basis"],[player_row(p,"opponent") for p in sorted(opponents,key=lambda p:num(p.get("expected")) or 0,reverse=True)],"opponents-table")
+        opp_content+=filters("opponents-table",{str(p["manager"]) for p in opponents},True)+table(["Spieler","Pos.","Manager","Fantasy-XI","LigaInsider","Prognose","Ohne LI","LI Δ","Marktwert","MW/Tag","Pkt./Mio.","Am Markt","Risiko","Basis"],[player_row(p,"opponent") for p in sorted(opponents,key=lambda p:num(p.get("expected")) or 0,reverse=True)],"opponents-table")
     else:
         opp_content+='<div class="md-empty">Keine Mitmanager-Prognosen aus einem passenden abgeschlossenen Run gefunden. Starte eine normale Analyse.</div>'
     opponents_html=panel("opponents","Mitmanager & P2P",str(len(opponents))+" Spieler · Fantasy-Aufstellung und Bundesliga-Startelf sind unterschiedliche Angaben.",opp_content)
     history=[ "<tr>"+cell(day)+cell(b,esc(fmt(b)))+cell(y,esc(fmt(y)))+cell(y-b if y is not None and b is not None else None,esc(signed(y-b,1)) if y is not None and b is not None else "–")+"</tr>" for day,b,y in data.get("history",[])]
     prospective=["<tr>"+cell(day)+cell(b,esc(fmt(b)))+cell(y,esc(fmt(y)))+"</tr>" for day,b,y in data.get("prospective",[])]
     obs=data.get("observed") or (0,None,None)
-    work=["<tr>"+cell(p.get("name"))+cell(p.get("own_rest"),esc(fmt(p.get("own_rest"))))+cell(p.get("opponent_rest"),esc(fmt(p.get("opponent_rest"))))+cell("Ja" if p.get("workload_known") else "Unbekannt")+"</tr>" for p in own]
-    accuracy=panel("accuracy","Modellkontrolle","Historische Referenzen und tatsächlich archivierte Prognosen. LigaInsider-Faktoren sind experimentell.",'<div class="metrics md-metrics">'+metric("Spieler-Vergleiche",fmt(obs[0],0))+metric("MAE",fmt(obs[1],2))+metric("Bias",fmt(obs[2],2))+metric("Modell",d.get("model","–"))+'</div><h3>Historische Referenz</h3>'+table(["ST","Erwartet","Ist","Abweichung"],history,"hist-table")+'<h3>Verifizierte Prognosen</h3>'+table(["ST","Erwartet","Ist"],prospective,"prospective-table")+'<h3>Wettbewerbsbelastung</h3>'+table(["Spieler","Eigene Pause (h)","Gegnerpause (h)","Daten vorhanden"],work,"work-table"))
+    work=[]
+    details={p.get("player_id"):p for p in data.get("details",[])}
+    for p in own:
+        w=details.get(p.get("player_id"),{}).get("own_workload") or {}
+        work.append("<tr>"+cell(p.get("name"))+cell(p.get("own_rest"),esc(fmt(p.get("own_rest"))))+cell(p.get("opponent_rest"),esc(fmt(p.get("opponent_rest"))))+cell(w.get("played_7d"),esc(fmt(w.get("played_7d"),0)))+cell(w.get("scheduled_7d"),esc(fmt(w.get("scheduled_7d"),0)))+cell(w.get("extra_7d"),esc(fmt(w.get("extra_7d"),0)))+cell("Ja" if p.get("workload_known") else "Unbekannt")+"</tr>")
+    band=d.get("band")
+    band_note='<p class="muted">Orientierender historischer Fehlerbereich: '+fmt(band[0])+' bis '+fmt(band[1])+' Punkte; kein abgesichertes Prognoseintervall.</p>' if isinstance(band,list) and len(band)==2 else ""
+    accuracy=panel("accuracy","Modellkontrolle","Historische Referenzen und tatsächlich archivierte Prognosen. LigaInsider-Faktoren sind experimentell.",'<div class="metrics md-metrics">'+metric("Spieler-Vergleiche",fmt(obs[0],0))+metric("MAE",fmt(obs[1],2))+metric("Bias",fmt(obs[2],2))+metric("Modell",d.get("model","–"))+'</div>'+band_note+'<h3>Historische Referenz</h3>'+table(["ST","Erwartet","Ist","Abweichung"],history,"hist-table")+'<h3>Verifizierte Prognosen</h3>'+table(["ST","Erwartet","Ist"],prospective,"prospective-table")+'<h3>Wettbewerbsbelastung</h3>'+table(["Spieler","Eigene Pause (h)","Gegnerpause (h)","Gespielt / 7d","Geplant / 7d","Pokal/Europa","Daten vorhanden"],work,"work-table"))
     recent=""
     if render_recent:
         try:
@@ -344,6 +377,7 @@ body:has(.md-nav) section,body.md-active section{background:var(--md-surface);bo
 .md-nav a{border:1px solid transparent;border-radius:8px;padding:9px 13px;color:var(--md-muted);font-size:13px;font-weight:650;white-space:nowrap;line-height:1.2}
 .md-nav a[aria-current="page"]{background:#263b57;color:#e5efff;border-color:#41628a}
 .md-nav a:hover,.md-action-grid a:hover{color:#fff;border-color:#5c7da1}
+.md-panel{scroll-margin-top:85px}
 .md-section-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:18px}
 .md-section-head h2{font-size:clamp(21px,2.5vw,27px);letter-spacing:-.025em;margin:0}
 .md-section-head p{margin:5px 0 0}
@@ -490,6 +524,7 @@ function init(){
        rows.sort((a,b)=>{
          const ca=a.cells[col],cb=b.cells[col],x=ca.dataset.sort,y=cb.dataset.sort;
          if(x!==''&&y!=='')return dir*(Number(x)-Number(y));
+         if((x!=='')!==(y!==''))return x!==''?-1:1;
          const sa=ca.textContent.trim(),sb=cb.textContent.trim();
          const missing=v=>v==='–'||v==='Unbekannt'||v==='';
          if(missing(sa)!==missing(sb))return missing(sa)?1:-1;
