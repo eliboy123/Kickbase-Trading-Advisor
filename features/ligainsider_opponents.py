@@ -56,7 +56,9 @@ def report_opponents(frame, coverage=None):
     owners={text_value(p.get("manager")) for p in roster}-{None}
     coverage_ok=isinstance(coverage,pd.DataFrame) and not coverage.empty and {"manager","status","roster_count"}.issubset(coverage.columns)
     verified=set()
+    expected_owners=set(owners)
     if coverage_ok:
+        expected_owners.update(text_value(n) for n in coverage["manager"] if text_value(n))
         for p in coverage.to_dict("records"):
             name=text_value(p.get("manager"))
             count=finite(p.get("roster_count"))
@@ -79,7 +81,7 @@ def report_opponents(frame, coverage=None):
             selection="selected" if slot is not None and slot>=0 and slot.is_integer() else "not_selected" if manager in verified else "unknown"
             record=dict(manager=manager,player_id=pid,name=text_value(p.get("last_name")) or pid,
                 club=text_value(p.get("team_name")),position=row.get("position"),
-                fantasy_selection=selection,roster_verified=manager in verified,
+                fantasy_selection=selection,lineup_slot=int(slot) if slot is not None and slot>=0 and slot.is_integer() else None,roster_verified=manager in verified,
                 on_market=pid in ctx["market_ids"],ligainsider_status=obs.get("status","unknown"),
                 competition_count=obs.get("competition_count"),ligainsider=row.get("ligainsider"),
                 mv=row.get("mv"),daily_mv_change=row.get("daily_mv_change"),
@@ -96,7 +98,7 @@ def report_opponents(frame, coverage=None):
             rejected+=1
             print(f"Opponent forecast unavailable for player {pid}: {type(exc).__name__}")
     known=sum(r["ligainsider_status"]!="unknown" for r in rows)
-    print(f"LigaInsider opponents: {known}/{len(roster)} linked; {len(rows)}/{len(roster)} scored; {len(verified)}/{len(owners)} rosters verified; rejected={rejected}")
+    print(f"LigaInsider opponents: {known}/{len(roster)} linked; {len(rows)}/{len(roster)} scored; {len(verified)}/{len(expected_owners)} rosters verified; rejected={rejected}")
     if not rows:
         return rows
     df=pd.DataFrame(rows)
@@ -107,7 +109,7 @@ def report_opponents(frame, coverage=None):
     summaries=[]
     for manager,g in df.groupby("manager"):
         selected=g[g.fantasy_selection=="selected"]
-        complete=manager in verified and len(selected)==11 and selected.source.ne("fallback").all() and len(g)==sum(text_value(p.get("manager"))==manager for p in roster)
+        complete=manager in verified and len(selected)==11 and selected.lineup_slot.nunique()==11 and selected.source.ne("fallback").all() and len(g)==sum(text_value(p.get("manager"))==manager for p in roster)
         summaries.append(dict(manager=manager,players=len(g),ligainsider_known=int(g.ligainsider_status.ne("unknown").sum()),
             selected_count=len(selected),selected_forecast=round(selected.expected.sum(),2) if complete else None,
             selected_partial_sum=round(selected.expected.sum(),2) if len(selected) else None,
@@ -116,7 +118,9 @@ def report_opponents(frame, coverage=None):
     print(pd.DataFrame(summaries).to_string(index=False))
     print("Selected forecasts use our model scale for comparison, not manager-specific calibration; incomplete selections are not ranked.")
     print("\n=== FINAL P2P OFF-MARKET WATCHLIST ===")
-    eligible=df[(~df.on_market)&df.roster_verified&df.ligainsider_status.isin(["starter","alternative"])&df.source.ne("fallback")&(df.availability==1)&(df.mv>0)&(df.expected>0)]
+    eligible=df[(~df.on_market)&df.roster_verified&df.ligainsider_status.isin(["starter","alternative"])&df.source.ne("fallback")&(df.availability==1)&df.availability_status.eq("Kein Ausfall gemeldet")&(df.mv>0)&(df.expected>0)]
     print(eligible.sort_values(["expected","points_per_million"],ascending=False)[cols].to_string(index=False,float_format=lambda x:f"{x:.2f}"))
+    print("\\n=== P2P NOT SELECTED BY OWNER ===")
+    print(eligible[eligible.fantasy_selection=="not_selected"].sort_values(["expected","points_per_million"],ascending=False)[cols].to_string(index=False,float_format=lambda x:f"{x:.2f}"))
     print("Watchlist is indicative, not a seller commitment. Fantasy not_selected is not a real-life bench status; unknown LigaInsider data remains neutral.")
     return rows
