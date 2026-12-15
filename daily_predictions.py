@@ -352,5 +352,13 @@ display(low_points_df[[
 ]])
 print("Points are based on completed matchdays in the cached performance data, not live official totals.")
 
+# Reuse the already computed opponent inventory, if present in this analysis mode.
+try:
+    from features.ligainsider_opponents import report_opponents
+    if "opponent_df" in locals():
+        report_opponents(opponent_df, locals().get("opponent_coverage"))
+except Exception as exc:
+    print(f"LigaInsider opponent report unavailable ({type(exc).__name__}): {exc}")
+
 # Send email with recommendations
 send_mail(manager_budgets_df, market_recommendations_df, squad_recommendations_df, email)
