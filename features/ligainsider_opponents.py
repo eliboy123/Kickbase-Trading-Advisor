@@ -64,6 +64,7 @@ def report_opponents(frame, coverage=None):
             count=finite(p.get("roster_count"))
             if p.get("status")=="OK" and count==sum(text_value(r.get("manager"))==name for r in roster):
                 verified.add(name)
+    owners_with_slots={text_value(p.get("manager")) for p in roster if finite(p.get("lineup_slot")) is not None and finite(p.get("lineup_slot"))>=0 and finite(p.get("lineup_slot")).is_integer()}
     rows=[]
     rejected=0
     for p in roster:
@@ -78,7 +79,7 @@ def report_opponents(frame, coverage=None):
             obs=row.get("ligainsider") or {}
             slot=finite(p.get("lineup_slot"))
             # Missing slot is not proof of bench if roster count is unverified.
-            selection="selected" if slot is not None and slot>=0 and slot.is_integer() else "not_selected" if manager in verified else "unknown"
+            selection="selected" if slot is not None and slot>=0 and slot.is_integer() else "not_selected" if manager in verified and manager in owners_with_slots else "unknown"
             record=dict(manager=manager,player_id=pid,name=text_value(p.get("last_name")) or pid,
                 club=text_value(p.get("team_name")),position=row.get("position"),
                 fantasy_selection=selection,lineup_slot=int(slot) if slot is not None and slot>=0 and slot.is_integer() else None,roster_verified=manager in verified,
@@ -120,7 +121,7 @@ def report_opponents(frame, coverage=None):
     print("\n=== FINAL P2P OFF-MARKET WATCHLIST ===")
     eligible=df[(~df.on_market)&df.roster_verified&df.ligainsider_status.isin(["starter","alternative"])&df.source.ne("fallback")&(df.availability==1)&df.availability_status.eq("Kein Ausfall gemeldet")&(df.mv>0)&(df.expected>0)]
     print(eligible.sort_values(["expected","points_per_million"],ascending=False)[cols].to_string(index=False,float_format=lambda x:f"{x:.2f}"))
-    print("\\n=== P2P NOT SELECTED BY OWNER ===")
+    print("\n=== P2P NOT SELECTED BY OWNER ===")
     print(eligible[eligible.fantasy_selection=="not_selected"].sort_values(["expected","points_per_million"],ascending=False)[cols].to_string(index=False,float_format=lambda x:f"{x:.2f}"))
     print("Watchlist is indicative, not a seller commitment. Fantasy not_selected is not a real-life bench status; unknown LigaInsider data remains neutral.")
     return rows
