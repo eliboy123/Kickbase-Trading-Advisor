@@ -1,0 +1,26 @@
+name: Modern local dashboard tests
+on:
+  push:
+    branches: [feature/modern-local-dashboard]
+  pull_request:
+    paths:
+      - 'local_ui/**'
+      - 'scripts/install_modern_dashboard.py'
+      - 'tests/test_modern_dashboard.py'
+      - 'tests/browser_modern_dashboard.py'
+      - '.github/workflows/modern-dashboard.yml'
+permissions:
+  contents: read
+jobs:
+  browser-and-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m compileall -q local_ui scripts/install_modern_dashboard.py
+      - run: python -m unittest discover -s tests -p test_modern_dashboard.py -v
+      - run: pip install playwright
+      - run: python -m playwright install --with-deps chromium
+      - run: PYTHONPATH=. python tests/browser_modern_dashboard.py
