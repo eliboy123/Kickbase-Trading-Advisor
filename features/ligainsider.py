@@ -1,7 +1,7 @@
 """Optional, private LigaInsider JSON observations; no account access.
 
 Input is a locally supplied JSON file from an authorized data source.
-Never infer fitness from absence of a player in the source.
+Never infer fitness from absence of a player in the source.\nA not_listed observation describes lineup omission, not fitness.
 """
 import json
 import os
@@ -56,7 +56,7 @@ def refresh_feed():
 def load_observations(day, now):
     path = os.getenv("LIGAINSIDER_DATA_FILE") or refresh_feed()
     if not path:
-        print("LigaInsider: no data file configured; baseline unchanged.")
+        print("LigaInsider: no optional JSON feed configured.")
         return {}
     try:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -76,14 +76,14 @@ def load_observations(day, now):
                     continue
                 pid = str(int(item["player_id"]))
                 status = item["status"]
-                if status not in ("starter", "bench", "alternative", "out", "doubtful", "unknown"):
+                if status not in ("starter", "bench", "alternative", "not_listed", "out", "doubtful", "unknown"):
                     continue
                 if pid in records and stamp == records[pid][0] and (status != records[pid][1]["status"] or str(item["team"]) != records[pid][1]["team"]):
                     conflicts.add((pid, stamp))
                 if pid not in records or stamp > records[pid][0]:
                     records[pid] = (stamp, dict(status=status, source_url=item["source_url"],
                                                observed_at=stamp.isoformat(), matchday=int(day),
-                                               team=str(item["team"])))
+                                               team=str(item["team"]), competition_count=item.get("competition_count")))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
                 continue
         print(f"LigaInsider: {len(records)} current observations for ST {day}.")
@@ -100,8 +100,10 @@ def apply_observation(availability, rotation, observation):
     if status == "doubtful":
         return min(availability, .8), rotation
     if status == "alternative":
-        return availability, min(rotation, .90)
-    if status == "bench":
+        count=(observation or {}).get("competition_count")
+        cap={1:.90,2:.80,3:.70}.get(count,.90) if type(count) is int else .90
+        return availability, min(rotation, cap)
+    if status in ("bench", "not_listed"):
         return availability, min(rotation, .65)
     if status == "starter" and availability == 1.0:
         return availability, max(rotation, .95)
