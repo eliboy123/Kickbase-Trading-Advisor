@@ -18,7 +18,7 @@ def run():
                 page.locator("body.md-active").wait_for()
                 assert page.locator("#overview").is_visible()
                 assert not page.locator("#squad").is_visible()
-                assert page.locator("#overview").get_by_text("11,84 Mio. €",exact=True).is_visible()
+                assert page.locator("#overview").get_by_text("11,84 Mio. €",exact=True).first.is_visible()
                 page.locator('.md-nav [data-tab="opponents"]').click()
                 assert page.locator("#opponents").is_visible()
                 assert not page.locator("#overview").is_visible()
