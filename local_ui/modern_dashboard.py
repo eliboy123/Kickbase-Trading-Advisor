@@ -332,7 +332,7 @@ def render(root,load_dashboard,render_recent=None):
             continue
         cash=p.get("cash_if_all_bench_sold")
         cards.append('<details class="md-plan"'+(' open' if key=="deadline_budget" else '')+'><summary><span>'+esc(label)+'</span><strong>'+fmt(p.get("points"),2)+' Pkt.</strong><span class="'+tone(cash)+'">'+esc(money(cash))+'</span></summary>'+formation(p,own)+'<p><strong>Verkaufen:</strong> '+esc(", ".join(p.get("sell",[])) or "Keine")+'</p><p class="muted">Gegnerkonflikte: '+esc(p.get("conflicts"))+' · Risiko: '+fmt(p.get("risk"))+'</p></details>')
-    lineup=panel("lineup","Aufstellungsplanung","Restbudget unter Annahme der angegebenen Verkäufe zum aktuellen MW. Offene Gebote und Gebühren nicht einberechnet.",transfer_planner(own,market,balance,bids,t['bid_count'],t['bid_total'])+(''.join(cards) or '<p>Keine passende Variante gespeichert.</p>'))
+    lineup=panel("lineup","Aufstellungsplanung","Interaktive Simulation auf Basis des letzten Runs. Kauf- und Verkaufspreise sowie offene Gebote sind einstellbar.",transfer_planner(own,market,balance,bids,t['bid_count'],t['bid_total'])+(''.join(cards) or '<p>Keine passende Variante gespeichert.</p>'))
     rows=[]
     for r in manager_summary(opponents,raw):
         name,place,pts,count,xi,known,expected,mv,buy=r
@@ -385,6 +385,9 @@ def render_logs(runs):
     return ''.join(rows) or "Noch keine gespeicherten Runs."
 
 CSS="""
+
+.tp-board{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr) minmax(0,1fr);gap:12px;align-items:start}.tp-side{display:grid;gap:12px;min-width:0}.tp-panel{min-width:0;background:#111b28;border:1px solid #344358;border-radius:14px;padding:12px}.tp-panel h3{margin:0 0 4px;font-size:15px}.tp-panel>p{margin:0 0 12px;font-size:12px}.tp-table-wrap{overflow:auto;max-height:430px}.tp-table{width:100%;border-collapse:collapse;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}.tp-table th{color:#a2b1c3;text-align:right;font-size:10px;position:sticky;top:0;background:#172333;padding:7px;z-index:1}.tp-table td{padding:7px 5px;text-align:right;border-bottom:1px solid #2b394b}.tp-table td:first-child,.tp-table th:first-child{text-align:left;position:sticky;left:0;background:#172333;min-width:95px;z-index:1}.tp-table th:first-child{z-index:2}.tp-table td small{display:block;font-size:10px}.tp-table input{width:104px;font-size:11px!important;padding:5px!important}.tp-table tr[draggable]{cursor:grab}.tp-table tr:hover td{background:#263b50}.tp-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:9px;margin:12px 0}.tp-metric{border:1px solid #344358;background:#192637;padding:12px;border-radius:10px;min-width:0}.tp-metric small{display:block;color:#a2b1c3;font-size:11px}.tp-metric strong{display:block;font-size:clamp(15px,1.6vw,23px);font-variant-numeric:tabular-nums;margin:4px 0;overflow-wrap:anywhere}.tp-settings{margin:12px 0;padding:10px 12px;border:1px solid #344358;border-radius:10px}.tp-settings summary{cursor:pointer;color:#a2b1c3}.tp-pitch{min-height:350px!important;padding:10px 4px!important;display:flex;flex-direction:column;justify-content:space-around;overflow:hidden}.tp-line{gap:4px!important;position:relative;padding:15px 0 4px;min-height:74px}.tp-position{position:absolute;top:0;left:4px;font-size:9px;color:#c3dfcf}.tp-player{background:#153d30;border:1px solid #759e8a;border-radius:7px;padding:6px 3px;text-align:center;flex:1;min-width:0;max-width:100px;cursor:grab;color:white;overflow-wrap:anywhere;font-size:11px}.tp-player small{display:block;color:#c1d9cb;font-size:8px}.tp-player strong{display:block;margin:3px 0}.tp-player span{color:#d5f4e3;font-weight:650}.tp-locked{border:2px solid #a6e5c1}.tp-new{background:#346650}.tp-dragging .tp-pitch,.tp-dragging .tp-side{outline:2px dashed #7eaccc;outline-offset:3px}.tp-dialog{width:min(440px,92vw);color:#ebf1f8;background:#182536;border:1px solid #49627c;border-radius:14px;padding:22px}.tp-dialog::backdrop{background:#050a12b8}.tp-dialog input{width:100%;margin-top:5px}.tp-dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px;flex-wrap:wrap}.tp-info{font-size:12px;line-height:1.55}.tp-panel>input{width:100%;margin-bottom:10px}.tp-center{position:sticky;top:65px}@media(max-width:1250px){.tp-board{grid-template-columns:1fr 1fr}.tp-center{grid-column:1/-1;grid-row:1;position:static}.tp-pitch{max-width:700px}}@media(max-width:650px){.tp-board{grid-template-columns:1fr}.tp-center{grid-column:1}.tp-player{font-size:10px}.tp-table-wrap{max-height:360px}}
+
 .md-tp-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:9px;border-bottom:1px solid var(--md-border)}.md-tp-row>span,.md-tp-row>strong{flex:1;min-width:120px}.md-tp-row input{width:145px}.md-tp-list{max-height:420px;overflow:auto}.md-tp-list [draggable=true]{cursor:grab}#md-transfer-planner .md-pitch{min-height:110px}#md-transfer-planner label{font-size:12px;color:var(--md-muted)}
 
 :root{color-scheme:dark;--md-bg:#0d121b;--md-surface:#151d29;--md-raised:#1b2635;--md-border:#2b394b;--md-text:#ebf1f8;--md-muted:#a2b1c3;--md-blue:#8bbcff;--md-green:#81d9ae;--md-red:#ff9b9f;--md-amber:#f6cb83}
@@ -561,6 +564,7 @@ if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',
 SCRIPT += r"""
 
 (function(){
+'use strict';
 function startPlanner(){
  const root=document.getElementById('md-transfer-planner');if(!root)return;
  const data=JSON.parse(root.dataset.plan), own=data.players.filter(p=>p.group==='own'), market=data.players.filter(p=>p.group==='market'), by=new Map(data.players.map(p=>[p.player_id,p]));
@@ -571,43 +575,92 @@ function startPlanner(){
  const button=(txt,fn)=>{const b=el('button',txt);b.type='button';b.addEventListener('click',fn);return b};
  function input(value,fn,min=0){const e=el('input');e.type='number';e.step='1';e.min=String(min);e.value=valid(value)?String(Math.round(value)):'';e.addEventListener('change',()=>fn(e.value===''?null:Number(e.value)));return e}
  function label(txt,control){const l=el('label',txt);l.append(control);return l}
- const controls=el('div',undefined,'md-filters'), metrics=el('div',undefined,'metrics md-metrics'), pitch=el('div',undefined,'md-pitch'), info=el('p',undefined,'muted'), buysBox=el('div'), sellsBox=el('div'), ownBox=el('div'), marketBox=el('div',undefined,'md-tp-list');
- let balance=data.balance, bonus=0, reserve=0, mode='expected', includeBids=true, haircut=0;
+ let balance=data.balance, bonus=0, reserve=0, mode='expected', includeBids=true, haircut=0, latestXI=[], manual=false;
  const knownBids=new Map(data.bids.map(b=>[String(b.id),b.amount]));
- function add(id){const p=by.get(id);if(!p||p.group!=='market'||buys.has(id))return;const price=knownBids.get(id)??(valid(p.mv)&&valid(p.listing_price)?Math.max(p.mv,p.listing_price):p.listing_price??p.mv);buys.set(id,price);draw()}
- function drop(e){e.preventDefault();add(e.dataTransfer.getData('text/plain'))}
- pitch.addEventListener('dragover',e=>e.preventDefault());pitch.addEventListener('drop',drop);
- const select=el('select');for(const [v,t] of [['expected','Normale Prognose'],['robust_expected','Robuste Prognose (Fallback normal)'],['raw','Historischer Schnitt'],['robust_avg','Robuster Schnitt (Fallback normal)']]){const o=el('option',t);o.value=v;select.append(o)}
+ const controls=el('div',undefined,'md-filters'), metrics=el('div',undefined,'tp-metrics'), pitch=el('div',undefined,'md-pitch tp-pitch'), info=el('p',undefined,'tp-info'), purchaseInfo=el('p',undefined,'tp-info'), grid=el('div',undefined,'tp-board'), ownBox=el('div'), expandedBox=el('div'), marketBox=el('div'), sellsBox=el('div');
+ const search=el('input');search.type='search';search.placeholder='Spieler suchen …';search.addEventListener('input',()=>renderMarket());
+ const select=el('select');for(const [v,t] of [['expected','Normale Prognose'],['robust_expected','Robuste Prognose'],['raw','Historischer Schnitt'],['robust_avg','Robuster Schnitt']]){const o=el('option',t);o.value=v;select.append(o)}
  select.onchange=()=>{mode=select.value;draw()};
  const chk=el('input');chk.type='checkbox';chk.checked=true;chk.onchange=()=>{includeBids=chk.checked;draw()};
- controls.append(label('Kontostand (€)',input(balance,v=>{balance=v;draw()},-1e9)),label('Bonus bis Deadline (€)',input(0,v=>{bonus=v??0;draw()})),label('Sicherheitspuffer (€)',input(0,v=>{reserve=v??0;draw()})),label('Verkaufsabschlag (%)',input(0,v=>{haircut=Math.max(0,Math.min(100,v??0));draw()})),label('Punktebasis',select),label('Weitere offene Gebote reservieren',chk),button('Plan zurücksetzen',()=>{buys.clear();locks.clear();excluded.clear();sale.clear();draw()}));
- const query=el('input');query.type='search';query.placeholder='Transfermarkt durchsuchen';query.oninput=drawMarket;
- root.append(el('h3','Interaktiver Transferplaner'),el('p','Spieler vom Markt auf das Spielfeld ziehen oder + drücken. Zugänge sind Pflichtspieler; übrige Plätze werden automatisch optimiert. Nur Simulation, keine Transfers.', 'muted'),controls,metrics,info,pitch,el('h3','Geplante Käufe'),buysBox,el('h3','Optimale Verkäufe'),sellsBox,el('h3','Eigene Spieler fixieren / ausschließen'),ownBox,el('h3','Transfermarkt'),query,marketBox);
+ const reset=button('Plan zurücksetzen',()=>{buys.clear();locks.clear();excluded.clear();sale.clear();manual=false;draw()});
+ controls.append(label('Kontostand (€)',input(balance,v=>{balance=v;draw()},-1e9)),label('Bonus bis Deadline (€)',input(0,v=>{bonus=Math.max(0,v??0);draw()})),label('Sicherheitspuffer (€)',input(0,v=>{reserve=Math.max(0,v??0);draw()})),label('Verkaufsabschlag (%)',input(0,v=>{haircut=Math.max(0,Math.min(100,v??0));draw()})),label('Punktebasis',select),label('Weitere offene Gebote reservieren',chk),reset);
+ function panel(title,sub,content,extra){const p=el('div',undefined,'tp-panel');p.append(el('h3',title),el('p',sub,'muted'));if(extra)p.append(extra);p.append(content);return p}
+ const center=panel('Startelf','Spieler aus den Listen auf einen Platz oder eine Positionsreihe ziehen. Fixierte Spieler bleiben in der Elf.',pitch);
+ center.classList.add('tp-center');center.append(info,purchaseInfo);
+ const left=el('div',undefined,'tp-side'), right=el('div',undefined,'tp-side');
+ left.append(panel('Wahrer Kader','Unveränderter Bestand aus dem letzten Run.',ownBox),panel('Transfermarkt','Kauf erst nach Bestätigung simuliert.',marketBox,search));
+ right.append(panel('Erweiterter Kader','Bestand nach simulierten Käufen und Verkäufen.',expandedBox),panel('Verkaufskandidaten','Automatisch ermittelt. Preise bearbeitbar.',sellsBox));
+ grid.append(left,center,right);
+ const settings=el('details',undefined,'tp-settings');settings.append(el('summary','Finanz- und Modelleinstellungen'),controls);
+ root.append(el('h3','Transferstudio'),el('p','Drag-and-drop · ausschließlich Simulation · keine echten Transfers','muted'),metrics,settings,grid);
+ const dialog=el('dialog',undefined,'tp-dialog');root.append(dialog);
+ let pending=null;
  const score=p=>valid(p[mode])?p[mode]:mode==='robust_expected'?p.expected:mode==='robust_avg'?p.raw:null;
  const sellPrice=p=>sale.has(p.player_id)?sale.get(p.player_id):valid(p.mv)?Math.floor(p.mv*(1-haircut/100)):null;
- function drawMarket(){marketBox.replaceChildren();const q=query.value.toLocaleLowerCase('de');for(const p of [...market].sort((a,b)=>(score(b)??-Infinity)-(score(a)??-Infinity))){if(!String(p.name).toLocaleLowerCase('de').includes(q))continue;const line=el('div',undefined,'md-tp-row');line.draggable=true;line.ondragstart=e=>e.dataTransfer.setData('text/plain',p.player_id);line.append(el('span',p.name+' · '+(pos[p.position]||'?')+' · '+pts(score(p))+' P · '+euro(p.mv)),button(buys.has(p.player_id)?'Entfernen':'+',()=>{if(buys.has(p.player_id)){buys.delete(p.player_id);draw()}else add(p.player_id)}));marketBox.append(line)}}
+ function drag(node,p){node.draggable=true;node.addEventListener('dragstart',e=>{e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',p.player_id);root.classList.add('tp-dragging')});node.addEventListener('dragend',()=>root.classList.remove('tp-dragging'))}
+ function dropZone(node,fn){node.addEventListener('dragover',e=>{e.preventDefault();e.dataTransfer.dropEffect='move'});node.addEventListener('drop',e=>{e.preventDefault();e.stopPropagation();root.classList.remove('tp-dragging');fn(e.dataTransfer.getData('text/plain'))})}
+ function confirmDrop(id,target=null,rowPos=null){
+  const p=by.get(id);if(!p||id===target)return;
+  if(rowPos!==null&&p.position!==rowPos){info.textContent='Position passt nicht. Ziehe '+p.name+' in die Reihe '+(pos[p.position]||'?')+'.';return}
+  if(latestXI.some(x=>x.player_id===id)&&!target&&locks.has(id))return;
+  const isNew=p.group==='market'&&!buys.has(id), replaced=target?by.get(target):null;
+  if(replaced&&replaced.position!==p.position){info.textContent='Nur Spieler derselben Position können direkt ersetzt werden.';return}
+  pending={id,target,isNew};
+  dialog.replaceChildren(el('h3',isNew?'Simulierten Kauf bestätigen':'Aufstellungsänderung bestätigen'),el('p',p.name+' · '+pos[p.position]+' · '+pts(score(p))+' P'),el('p','Marktwert: '+euro(p.mv)+(replaced?' · ersetzt '+replaced.name:''),'muted'));
+  let price=null;
+  if(isNew){price=el('input');price.type='number';price.min='1';price.step='1';price.value=valid(p.mv)?String(Math.round(p.mv)):'';dialog.append(label('Kaufpreis in Euro',price))}
+  const note=el('p','','muted'), actions=el('div',undefined,'tp-dialog-actions');
+  const ok=button('Bestätigen & optimieren',()=>{
+   if(!pending)return;
+   if(isNew){const v=Number(price.value);if(!valid(v)||v<=0||!Number.isSafeInteger(v)){note.textContent='Bitte einen gültigen Kaufpreis eingeben.';return}buys.set(id,v)}
+   if(target){locks.delete(target);excluded.add(target)}
+   excluded.delete(id);locks.add(id);manual=true;pending=null;dialog.close();draw();
+  });
+  actions.append(button('Abbrechen',()=>{pending=null;dialog.close()}),ok);dialog.append(note,actions);
+  if(price){const update=()=>{const v=Number(price.value);note.textContent=valid(p.mv)&&p.mv>0&&v>0?'Overpay: '+((v/p.mv-1)*100).toLocaleString('de-DE',{maximumFractionDigits:1})+' %':''};price.addEventListener('input',update);update()}
+  dialog.showModal();
+ }
+ dialog.addEventListener('cancel',()=>{pending=null});
+ dropZone(pitch,id=>confirmDrop(id));
+ function removeFromXI(id){const p=by.get(id);if(!p)return;dialog.replaceChildren(el('h3','Spieler aus Startelf entfernen?'),el('p',p.name+' bleibt im simulierten Bestand, sofern die Finanzoptimierung keinen Verkauf erfordert.'));const actions=el('div',undefined,'tp-dialog-actions');actions.append(button('Abbrechen',()=>dialog.close()),button('Bestätigen',()=>{locks.delete(id);excluded.add(id);manual=true;dialog.close();draw()}));dialog.append(actions);dialog.showModal()}
+ dropZone(expandedBox,removeFromXI);
+ function cancelBuy(id){const p=by.get(id);dialog.replaceChildren(el('h3','Simulierten Kauf zurücknehmen?'),el('p',p.name));const actions=el('div',undefined,'tp-dialog-actions');actions.append(button('Abbrechen',()=>dialog.close()),button('Bestätigen',()=>{buys.delete(id);locks.delete(id);excluded.delete(id);dialog.close();draw()}));dialog.append(actions);dialog.showModal()}
+ dropZone(marketBox,id=>{if(buys.has(id))cancelBuy(id)});
+ function table(container,players,kind){
+  container.replaceChildren();if(!players.length){container.append(el('p',kind==='sell'?'Keine Verkäufe erforderlich.':'Keine Spieler vorhanden.','muted'));return}
+  const wrap=el('div',undefined,'tp-table-wrap'), t=el('table',undefined,'tp-table'), head=el('thead'), hr=el('tr');
+  for(const name of ['Spieler','MW','Kauf / Verkauf (€)','Ø','Robust','Prog.'])hr.append(el('th',name));head.append(hr);t.append(head);
+  const body=el('tbody');for(const p of players){
+   const id=p.player_id,tr=el('tr'), name=el('td'), title=el('strong',p.name);name.append(title,el('small',(pos[p.position]||'?')+(locks.has(id)?' · Fixiert':'')+(buys.has(id)?' · Neu':''),'muted'));tr.append(name,el('td',euro(p.mv)));
+   const price=el('td');if(kind==='sell'){price.append(input(sellPrice(p),v=>{sale.set(id,v!==null&&v>=0?v:null);draw()}))}
+   else if(buys.has(id)){price.append(input(buys.get(id),v=>{if(valid(v)&&v>0&&Number.isSafeInteger(v))buys.set(id,v);draw()}))}
+   else if(kind==='market'){price.textContent=euro(p.mv)}
+   else {price.append(input(sellPrice(p),v=>{sale.set(id,v!==null&&v>=0?v:null);draw()}))}
+   if(kind==='own'&&p.selected)name.append(el('small','Aktuelle XI','muted'));
+   tr.append(price,el('td',pts(p.raw)),el('td',pts(p.robust_avg)),el('td',pts(p.expected)));drag(tr,p);body.append(tr)
+  }t.append(body);wrap.append(t);container.append(wrap)
+ }
+ function renderMarket(){const q=search.value.toLocaleLowerCase('de');table(marketBox,market.filter(p=>!buys.has(p.player_id)&&String(p.name).toLocaleLowerCase('de').includes(q)).sort((a,b)=>(score(b)??-Infinity)-(score(a)??-Infinity)),'market')}
  function draw(){
-  buysBox.replaceChildren();ownBox.replaceChildren();sellsBox.replaceChildren();metrics.replaceChildren();pitch.replaceChildren();
-  for(const [id,price] of buys){const row=el('div',undefined,'md-tp-row');row.append(el('strong',by.get(id).name),label('Kaufpreis (€)',input(price,v=>{buys.set(id,v);draw()})),button('Entfernen',()=>{buys.delete(id);draw()}));buysBox.append(row)}
-  if(!buys.size)buysBox.append(el('p','Noch keine Zugänge geplant.','muted'));
-  for(const p of own){const id=p.player_id,row=el('div',undefined,'md-tp-row');row.append(el('span',p.name+' · '+pts(score(p))+' P'),label('Verkaufserlös (€)',input(sellPrice(p),v=>{sale.set(id,v);draw()})),button(locks.has(id)?'Fixiert':'Fixieren',()=>{if(locks.has(id))locks.delete(id);else{locks.add(id);excluded.delete(id)}draw()}),button(excluded.has(id)?'Ausgeschlossen':'Ausschließen',()=>{if(excluded.has(id))excluded.delete(id);else{excluded.add(id);locks.delete(id)}draw()}));ownBox.append(row)}
-  drawMarket();
-  const tile=(title,value)=>{const x=el('div',undefined,'metric md-metric');x.append(el('small',title),el('strong',value));metrics.append(x)};
+  metrics.replaceChildren();pitch.replaceChildren();info.textContent='';purchaseInfo.textContent='';
+  table(ownBox,own,'own');renderMarket();
+  const tile=(title,value,sub='',cls='')=>{const x=el('div',undefined,'tp-metric');x.append(el('small',title),el('strong',value,cls),el('small',sub));metrics.append(x)};
   const costs=[...buys.values()], purchase=costs.every(x=>valid(x)&&x>=0)?costs.reduce((a,b)=>a+b,0):null;
   let otherBids=0;
   if(includeBids){if(data.bid_count===0)otherBids=0;else if(valid(data.bid_total)&&data.bids.length===data.bid_count)otherBids=[...knownBids].filter(([id])=>!buys.has(id)).reduce((s,[id,v])=>s+v,0);else otherBids=null}
-  tile('Kaufkosten',euro(purchase));tile('Weitere Gebote',euro(otherBids));
-  if(!valid(balance)||!valid(purchase)||!valid(otherBids)){info.textContent='Finanzdaten unvollständig. Kontostand / Kaufpreise ergänzen oder unbekannte offene Gebote bewusst deaktivieren.';return}
-  const cash=balance+bonus-purchase-otherBids, required=Math.max(0,reserve-cash);
-  const forced=[...buys.keys(),...locks].map(id=>by.get(id)), optional=own.filter(p=>!locks.has(p.player_id)&&!excluded.has(p.player_id)&&valid(score(p)));
+  tile('Kontostand',euro(balance),'Ausgangswert');tile('Käufe',euro(purchase),'Weitere Gebote: '+euro(otherBids));
+  const all=[...own,...[...buys.keys()].map(id=>by.get(id))];
+  table(expandedBox,all,'expanded');table(sellsBox,[],'sell');
+  const cashKnown=valid(balance)&&valid(purchase)&&valid(otherBids), cash=cashKnown?balance+bonus-purchase-otherBids:null, required=cashKnown?Math.max(0,reserve-cash):Infinity;
+  const forced=[...locks].map(id=>by.get(id)), optional=all.filter(p=>!locks.has(p.player_id)&&!excluded.has(p.player_id)&&valid(score(p)));
   if(forced.some(p=>!valid(score(p)))){info.textContent='Mindestens ein Pflichtspieler hat keine Punkteprognose.';return}
-  let best=null, fallback=null, nodes=0, limited=false;
+  let best=null,fallback=null,nodes=0,limited=false;
   const maxNodes=250000;
   function candidate(xi){
-   const ids=new Set(xi.map(p=>p.player_id)), bench=own.filter(p=>!ids.has(p.player_id)), sum=xi.reduce((s,p)=>s+score(p),0), maxSale=bench.reduce((s,p)=>s+(Math.max(0,sellPrice(p)??0)),0);
+   const ids=new Set(xi.map(p=>p.player_id)),bench=own.filter(p=>!ids.has(p.player_id)),sum=xi.reduce((s,p)=>s+score(p),0),maxSale=bench.reduce((s,p)=>s+Math.max(0,sellPrice(p)??0),0);
    const item={xi,bench,sum,maxSale};
    if(!fallback||sum>fallback.sum)fallback=item;
-   if(cash+maxSale>=reserve&&(!best||sum>best.sum+1e-8||Math.abs(sum-best.sum)<1e-8&&maxSale>best.maxSale))best=item;
+   if(cashKnown&&cash+maxSale>=reserve&&(!best||sum>best.sum+1e-8||Math.abs(sum-best.sum)<1e-8&&maxSale>best.maxSale))best=item;
   }
   for(const f of forms){
    const need=[1,...f];for(const p of forced)need[p.position-1]--;
@@ -620,31 +673,46 @@ function startPlanner(){
     if(groups[g].length-i<left||limited)return;
     for(let j=i;j<=groups[g].length-left&&!limited;j++)walk(g,j+1,left-1,[...xi,groups[g][j]]);
    }
-   walk(0,0,need[0],forced);
-   if(limited)break;
+   walk(0,0,need[0],forced);if(limited)break;
   }
-  const plan=best||fallback;
-  if(!plan){info.textContent='Keine gültige Elf mit diesen Pflichtspielern und Ausschlüssen gefunden.';return}
-  let sold=[], proceeds=0, saleLimited=false;
+  let plan=best||fallback;
+  if(!manual&&!buys.size){const selected=own.filter(p=>p.selected);if(selected.length===11){const ids=new Set(selected.map(p=>p.player_id));const bench=own.filter(p=>!ids.has(p.player_id));plan={xi:selected,bench,sum:selected.every(p=>valid(score(p)))?selected.reduce((s,p)=>s+score(p),0):null,maxSale:bench.reduce((s,p)=>s+Math.max(0,sellPrice(p)??0),0)}}}
+  if(!plan){latestXI=[];info.textContent='Keine gültige Elf mit den gewählten Pflichtspielern. Ziehe einen Spieler zurück in den erweiterten Kader.';for(const p of forced){const card=el('div',p.name,'tp-player');drag(card,p);pitch.append(card)}return}
+  latestXI=plan.xi;
+  let sold=[],proceeds=0,saleLimited=false;
   const available=plan.bench.filter(p=>valid(sellPrice(p))&&sellPrice(p)>=0);
-  if(best){
-   let choice=null, visits=0;
+  const feasible=cashKnown&&cash+plan.maxSale>=reserve;
+  if(feasible){
+   let choice=null,visits=0;
    function subset(i,list,total){
     if(++visits>250000){saleLimited=true;return}
     if(total>=required){if(!choice||list.length<choice.list.length||list.length===choice.list.length&&total<choice.total)choice={list,total};return}
     if(i===available.length||choice&&list.length>=choice.list.length||saleLimited)return;
-    subset(i+1,[...list,available[i]],total+sellPrice(available[i]));subset(i+1,list,total);
+    subset(i+1,[...list,available[i]],total+sellPrice(available[i]));subset(i+1,list,total)
    }
-   subset(0,[],0);
-   sold=choice?choice.list:[...available];proceeds=sold.reduce((s,p)=>s+sellPrice(p),0);
-  }else{sold=available;proceeds=plan.maxSale}
-  tile('Punkte gesamt',pts(plan.sum));tile('Ø pro Spieler',pts(plan.sum/11));tile('Verkaufserlöse',euro(proceeds));tile('Restbudget',euro(cash+proceeds));tile('Kaderwert nach Transfers',euro([...own.filter(p=>!sold.includes(p)),...buys.keys()].reduce((s,p)=>{const x=typeof p==='string'?by.get(p):p;return s+(valid(x.mv)?x.mv:0)},0)));
+   subset(0,[],0);sold=choice?choice.list:[...available];proceeds=sold.reduce((s,p)=>s+sellPrice(p),0)
+  }else if(cashKnown){sold=available;proceeds=plan.maxSale}
+  if(!manual&&!buys.size){sold=[];proceeds=0}
+  const remain=all.filter(p=>!sold.includes(p)), totalMV=own.every(p=>valid(p.mv))?own.reduce((s,p)=>s+p.mv,0):null;
+  const newMV=remain.every(p=>valid(p.mv))?remain.reduce((s,p)=>s+p.mv,0):null;
+  tile('Verkäufe',euro(proceeds),sold.length+' Spieler');tile('Restbudget',euro(cashKnown?cash+proceeds:null),'Bis Spieltagsbeginn',cashKnown&&cash+proceeds>=reserve?'good':'bad');tile('XI-Punkte',pts(plan.sum),'Ø '+pts(valid(plan.sum)?plan.sum/11:null)+' / Spieler');tile('Kaderwert',euro(newMV),remain.length+' Spieler');
   const robustFallback=mode.startsWith('robust')?plan.xi.filter(p=>!valid(p[mode])).length:0;
-  info.textContent=(best?'Finanzierbare Elf: maximale Punkte bei festen Zugängen; danach möglichst wenige Verkäufe und minimaler Mehrerlös.':'Nicht finanzierbar: beste sportliche Elf, Fehlbetrag '+euro(Math.max(0,reserve-cash-proceeds)))+(limited||saleLimited?' · Suchlimit erreicht, Ergebnis nicht garantiert optimal.':'')+(robustFallback?' · '+robustFallback+' Spieler mit normalem Ersatzwert.':'')+' · Verkaufspreise geschätzt; keine Garantie. 33%-Kaufgrenze separat beachten.';
-  for(const k of [4,3,2,1]){const line=el('div',undefined,'md-pitch-line');for(const p of plan.xi.filter(p=>p.position===k)){const card=el('div',undefined,'md-pitch-player');card.append(el('span',pos[k],'md-shirt'),el('strong',p.name),el('small',pts(score(p))+' P'+(buys.has(p.player_id)?' · NEU':'')));line.append(card)}pitch.append(line)}
-  for(const p of sold)sellsBox.append(el('div',p.name+' · '+euro(sellPrice(p)),'md-tp-row'));
-  if(!sold.length)sellsBox.append(el('p','Keine Verkäufe erforderlich.','muted'));
-  sellsBox.append(el('p','Verbleibende Bank: '+(plan.bench.filter(p=>!sold.includes(p)).map(p=>p.name).join(', ')||'Keine'),'muted'));
+  info.textContent=(!cashKnown?'Finanzdaten unvollständig – offene Gebote prüfen.':!manual&&!buys.size?'Aktuelle Startelf. Ziehe einen Spieler hinein, um die Optimierung zu starten.':feasible?'Finanzierbare Elf · maximale Punkte, danach möglichst wenige Verkäufe.':'Fehlbetrag: '+euro(Math.max(0,reserve-cash-proceeds)))+(limited||saleLimited?' · Suchlimit erreicht; Optimum nicht garantiert.':'')+(robustFallback?' · '+robustFallback+' normale Ersatzwerte.':'');
+  if(cashKnown&&valid(totalMV)){
+   const before=balance-purchase-otherBids, after=before+proceeds;
+   const mvAfterSales=totalMV-sold.reduce((s,p)=>s+(p.mv??0),0);
+   const cap=.33*totalMV, capAfter=.33*mvAfterSales;
+   const nowOK=before>=-cap, salesOK=after>=-capAfter;
+   purchaseInfo.textContent='33%-Grenze (vereinfachter Check ohne Anmeldebonus): '+(nowOK?'Käufe vor Verkäufen rechnerisch möglich.':salesOK?'Erst Verkäufe abschließen.':'Auch nach geplanten Verkäufen nicht ausreichend.')+' Kaufspielraum vor Verkäufen: '+euro(Math.max(0,balance+cap-otherBids))+'. Tatsächliche App-Grenze prüfen.';
+   purchaseInfo.classList.toggle('bad',!nowOK&&!salesOK);
+  }else purchaseInfo.textContent='33%-Grenze mangels vollständiger Finanzdaten nicht prüfbar.';
+  table(expandedBox,remain,'expanded');table(sellsBox,sold,'sell');
+  for(const k of [4,3,2,1]){
+   const line=el('div',undefined,'md-pitch-line tp-line');line.append(el('span',pos[k],'tp-position'));dropZone(line,id=>confirmDrop(id,null,k));
+   for(const p of plan.xi.filter(p=>p.position===k)){
+    const card=el('div',undefined,'tp-player'+(locks.has(p.player_id)?' tp-locked':'')+(buys.has(p.player_id)?' tp-new':''));card.append(el('small',locks.has(p.player_id)?'FIXIERT':buys.has(p.player_id)?'NEU':pos[k]),el('strong',p.name),el('span',pts(score(p))+' P'));drag(card,p);dropZone(card,id=>confirmDrop(id,p.player_id,k));line.append(card)
+   }pitch.append(line)
+  }
  }
  draw();
 }
