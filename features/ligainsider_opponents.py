@@ -89,6 +89,7 @@ def report_opponents(frame, coverage=None):
                 last5_weighted=finite(p.get("last5_weighted_avg")),start60_proxy=finite(p.get("start_11_est_pct")),
                 availability_status=text_value(p.get("availability_status")),
                 expected=row["expected"],baseline_expected=row["baseline_expected"],ligainsider_delta=row["ligainsider_delta"],
+                robust_avg=row.get("robust_avg"),robust_expected=row.get("robust_expected"),robust_n=row.get("robust_n"),robust_flags=row.get("robust_flags",[]),
                 points_per_million=row["points_per_million"],availability=row["availability"],rotation=row["rotation"],
                 risk=row["risk"],source=row["source"],own_model_scale=row["scale"],
                 matchday=ctx["day"],captured=ctx["stamp"])
