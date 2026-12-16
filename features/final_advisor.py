@@ -83,6 +83,58 @@ def optimize(rows,budget=None):
                     sell=[r["name"] for r in sold],cash_if_all_bench_sold=cash)
     return best
 
+def robust_recent_points(cache, pid, cutoff, season, team, matches, window=5):
+    """Separate form estimate; never infer a medical diagnosis from minutes.
+    Fixture context is matched to the current club and exact UTC match date.
+    Historical club changes cannot be verified in the performance cache.
+    """
+    frame=cache.get(pid)
+    if frame is None:
+        return None, 0, []
+    frame=frame[(frame.md+pd.Timedelta(hours=36)<cutoff)&
+                (frame.md>=pd.Timestamp(f"{season}-08-01",tz="UTC"))].tail(15)
+    records=[]
+    flags=[]
+    for row in frame.itertuples():
+        points=number(row.p)
+        minutes=number(row.mp)
+        if points is None:
+            continue
+        if minutes == 0:
+            flags.append(f"{row.md.date()}: no appearance")
+            continue
+        fixtures=[m for m in matches if m["finished"] and
+                  team in (m["home"],m["away"]) and
+                  m["date"].date()==row.md.date() and
+                  m["date"]+timedelta(hours=3)<cutoff and
+                  m["hg"] is not None and m["ag"] is not None]
+        blowout=len(fixtures)==1 and abs(fixtures[0]["hg"]-fixtures[0]["ag"])>=4
+        records.append((row.md.date(),points,minutes,blowout))
+    regular=[r for r in records if r[2] is not None]
+    regular_starter=len(regular)>=5 and sum(r[2]>=60 for r in regular)/len(regular)>=.6
+    accepted=[]
+    for date,points,minutes,blowout in reversed(records):
+        if blowout:
+            flags.append(f"{date}: team goal margin >=4 (current club proxy)")
+            continue
+        if regular_starter and minutes is not None and minutes<30:
+            flags.append(f"{date}: atypical short appearance; cause unknown")
+            continue
+        accepted.append(points)
+        if len(accepted)==window:
+            break
+    if len(accepted)<3:
+        return None,len(accepted),flags
+    # Symmetric median/MAD winsorization, with a points floor to avoid
+    # excessive clipping in small or nearly constant samples.
+    med=float(np.median(accepted))
+    mad=float(np.median([abs(v-med) for v in accepted]))
+    limit=max(75.0,3*1.4826*mad)
+    adjusted=[clip(v,med-limit,med+limit) for v in accepted]
+    if adjusted!=accepted:
+        flags.append("statistical extremes capped symmetrically")
+    return round(float(mean(adjusted)),2),len(accepted),flags
+
 def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,deadline,squad_df,market_df,archived_lineup,competition_id):
     clear_context()
     now=dt(stamp)
@@ -252,12 +304,19 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
         unadjusted=base*scale+(adjusted-base)*.5
         baseline_expected=0.0 if baseline_availability==0 else unadjusted*baseline_availability*baseline_rotation if unadjusted>=0 else unadjusted
         expected=0.0 if availability==0 else unadjusted*availability*rotation if unadjusted>=0 else unadjusted
+        robust,robust_n,robust_flags=robust_recent_points(cache,pid,now,key[1],team,matches)
+        robust_expected=None
+        if robust is not None:
+            rx=features(robust,of,home,form,ow,op)
+            ru=robust*scale+(predict(robust,rx,w)-robust)*.5
+            robust_expected=round(0.0 if availability==0 else ru*availability*rotation if ru>=0 else ru,2)
         mv=number(p.get("mv"))
         ask=number(p.get("listing_price"))
         growth=number(p.get("predicted_mv_target"))
         risk=(vol if vol is not None else 60)+(1-availability)*80+(1-rotation)*50
         row=dict(player_id=pid,name=str(p.get("last_name") or pid),group=group,team=team,opponent=opp,
                  position=int(number(p.get("position")) or 0),raw=base,source=source,expected=round(expected,2),context_features=x.tolist(),
+                 robust_avg=robust,robust_expected=robust_expected,robust_n=robust_n,robust_flags=robust_flags,
                  risk=round(risk,2),mv=mv,listing_price=ask,daily_mv_change=growth,
                  points_per_million=round(expected/(mv/1e6),2) if mv and mv>0 else None,
                  points_per_asking_million=round(expected/(ask/1e6),2) if ask and ask>0 else None,
@@ -311,6 +370,9 @@ def run_final(conn,key,completed,get,stamp,matches,names,workload,cache,day,dead
         print(df.sort_values(["expected","points_per_asking_million"],ascending=False)[["name","position","expected","listing_price","mv","daily_mv_change","points_per_asking_million","availability","risk"]].to_string(index=False,float_format=lambda x:f"{x:.2f}"))
     else:
         print("Market dataframe unavailable; existing market report remains active.")
+    print("\\n=== ROBUST RECENT POINTS (EXPERIMENTAL) ===")
+    for r in all_rows:
+        print(json.dumps({k:r[k] for k in ("player_id","name","group","raw","expected","robust_avg","robust_expected","robust_n","robust_flags")},ensure_ascii=False,allow_nan=False))
     # Empirical reference model error band, not a coverage guarantee.
     errors=[]
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='historical_squads'").fetchone():
